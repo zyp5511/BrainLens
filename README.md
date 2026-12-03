@@ -1,67 +1,64 @@
-<div align="center">
-
 # BrainLens
 
-**AI co-review for EEG** — from scalp EEG to SEEG: an evidence-grounded EEG / iEEG / SEEG neurophysiology workbench
+**Review EEG and SEEG with your own AI agent.** Open a local folder of recordings, ask a question on a waveform, and let your agent bring the relevant trace into the window you are reading.
 
-[![Python 3.11–3.13](https://img.shields.io/badge/python-3.11%E2%80%933.13-3776AB?logo=python&logoColor=white)](workbench/pyproject.toml)
-[![MCP Server: 7 Tools](https://img.shields.io/badge/MCP-7%20Tools-10B981)](workbench/src/brainlens/mcp_server.py)
-[![Formats](https://img.shields.io/badge/formats-EDF%20%C2%B7%20BDF%20%C2%B7%20FIF%20%C2%B7%20BrainVision%20%C2%B7%20BIDS-6366F1)](#supported-formats--signal-guardrails)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[Try the sample recording](#quick-start) · [Explore the workbench](#inside-the-workbench) · [Agent tools](#agent-tools) · [Documentation](#documentation)
 
-*Ask in the case, answer on the waveform — synchronized multi-channel EEG / iEEG / SEEG reader, admission timelines and navigation trends, Clinical Triad inspector, and live MDT case sheets wired directly to **Claude Code**, **Codex**, **Antigravity**, and **Cursor** via MCP.*
+<p><a href="docs/demo/readme/brainlens.mp4"><img src="docs/demo/readme/brainlens.gif" width="100%" alt="The complete BrainLens workbench, from the case overview through waveform review to the electrode map and case report" /></a></p>
 
-</div>
+Recorded on the public HUP134 dataset using a development build. [Watch the 42-second demo](docs/demo/readme/brainlens.mp4) · [Full launch walkthrough](https://github.com/user-attachments/assets/f7095cbc-efe1-4ee4-bf7a-d2962b82e8f0) · [Public recordings and credits](docs/demo/README.md#data-provenance--credits)
 
-https://github.com/user-attachments/assets/f7095cbc-efe1-4ee4-bf7a-d2962b82e8f0
+<a name="why-brainlens"></a>
 
-<p align="center">
-  <sub><b>BrainLens 1.0 launch video (~84 s, subtitled):</b> Live walkthrough across two public datasets — opening on the <code>HUP134</code> SEEG case sheet (before any verdicts) as the clinician highlights <code>LB10</code> and asks <i>"Does it recur in run-02?"</i>, watching the open reader jump to <code>run-02 / LB10</code> (~230 Hz) with the agent's reply in the inbox noting that the artifact model scores both events as artifact and flags them for visual review; <b>Case 1 · Scalp EEG</b> (<code>CHB-MIT chb01</code>, PhysioNet, ODC-By 1.0) browsing the 42-file admission timeline, asking <i>"Where are the seizures?"</i> from the waveform reader so the agent searches the timeline via MCP, opens the first annotated onset (<code>chb01_03</code> at <code>49:56</code>) on the 23-channel double-banana montage at <code>1–70 Hz</code>, replies right beside the trace, and pairs with a <code>Line length</code> navigation trend; <b>Case 2 · SEEG</b> (<code>HUP134</code>, OpenNeuro <code>ds004100</code>, CC0) separating multi-shaft bursts from focal candidates, inspecting <code>LB10</code> beside a locked-Y quiet control where the clinician marks <code>Uncertain</code> separately from the agent's <code>Artifact</code> verdict and plain model label, and exporting editable MDT slides in one click. <a href="docs/demo/README.md">Re-render it</a>.</sub>
+## Inside the Workbench
+
+**[Overview](docs/images/workbench-overview.png)** shows where to start. Follow seizure annotations across 42 scalp EEG files in the CHB-MIT example, or separate local HFO candidates from detections that occurred together across electrode shafts.
+
+**[Waveform Reader](docs/images/workbench-reader.png)** opens the selected channel and time window. Change the montage, compare a candidate with quiet activity at the same scale, or ask your agent a question with the recording and interval attached.
+
+**[3D & Report](docs/images/workbench-sheet.png)** connects each contact on the electrode map to its waveform. Carry reviewed intervals, signal quality and each reader’s judgment into the case discussion.
+
+<p>
+  <a href="docs/images/workbench-overview.png"><img src="docs/images/workbench-overview.png" width="410" alt="Overview grouping HUP134 detections by synchrony and comparing local candidates across recordings" /></a>
+  <a href="docs/images/workbench-sheet.png"><img src="docs/images/workbench-sheet.png" width="410" alt="3D &amp; Report showing the same case on a template electrode map alongside its discussion sheet" /></a>
 </p>
 
----
+In the five-minute HUP134 recording above, 1,147 of 1,150 HFO detections fell in five synchronous groups. Three local candidates remained for review. The electrode map uses template coordinates.
 
-## Why BrainLens?
+<a name="try-asking-your-agent"></a>
 
-Automated EEG and SEEG pipelines often return opaque event tables detached from the underlying waveforms—and force clinicians to bounce manually between vendor viewers, scripts, and slide decks. **BrainLens** keeps raw traces, long-recording timelines and navigation trends, spectral evidence, clinician verdicts, and your AI agent in one synchronized loop across scalp EEG, iEEG, and SEEG:
+## From a question to a reviewed case
 
-- **Navigate Long Scalp & Intracranial Recordings on One Clock** — Open multi-file EDF+/BDF+, BrainVision, and native vendor formats (Nihon Kohden, Persyst, Micromed, and more) with inter-file gaps preserved on an admission timeline, use quantitative trends strictly for signal navigation, and jump directly to expert annotations or candidate windows.
-- **Ask in the Case, Answer on the Waveform** — Highlight any contact or excerpt on the live MDT Case Sheet and send a question directly to your MCP agent (**Claude Code**, **Codex**, **Antigravity**, or **Cursor**); the agent queries admission timelines or cross-recording evidence, switches your open Waveform Reader live over SSE, and posts its reply inline under your question.
-- **See at a Glance Which Detections Fire Together** — On SEEG/iEEG screening runs, cross-shaft synchrony stratification separates widespread multi-shaft bursts (`≥5` electrode shafts within `±30 ms`, e.g., 5 burst episodes on `HUP134/run-01`) from focal candidates (`LB10`, `LC7`, `LC8`), so global transients never distort focal rankings and clicking any burst reveals every co-firing shaft at once.
-- **Check the Evidence and Own the Verdict** — Inspect each candidate's multi-channel context and Clinical Triad (raw trace + adjacent differential, ripple/fast-ripple envelope, Morlet time-frequency map) beside a locked-Y quiet control window, then press `1` Confirm, `2` Artifact, or `3` Uncertain—clinician verdicts are persisted separately from researcher, rehearsal, and AI agent assessments.
-- **Reviewed Evidence Goes Straight to the MDT** — Export editable MDT PowerPoint slide decks (`.pptx`) carrying the same Clinical Triad figures, focal rankings, and role-separated verdicts in one click, alongside annotated EDF+ / CSV and BIDS `*_events.tsv` exports.
+A reviewer sent this request from the open HUP134 Reader to Codex:
 
----
+> I’m presenting this case on Friday. Which contacts have local marks in both recordings? Show me a matching raw trace from the second recording, keep the uncertainty visible, and export a slide deck I can edit.
 
-## Two Ways to Use BrainLens
+Codex found marks on **LB10** in both recordings and opened the second trace in the same Reader. The acquisition reference was undocumented, so it left the waveform match unresolved. The reviewer opened the first mark at **179.435 s** and recorded **Uncertain**. The exported slide keeps that judgment alongside the signal and its model label.
 
-| | **BrainLens** (this repository) | **BrainLens Desktop** |
-| --- | --- | --- |
-| Agent | Your own agent over MCP: **Claude Code**, **Codex**, **Cursor** or **Antigravity** | Built into the app; add a model API key in its settings |
-| Runs as | Python package with a local browser workbench and the `brainlens-mcp` server | Electron desktop app |
-| Best for | Co-reviewing a case with the agent you already use, through to MDT case sheets and slides | A standalone review app with the agent inside |
-| Engine | PyHFO 4 (optional `brainlens[pyhfo]` extra) | PyHFO 4, bundled |
-| Get it | [Quick Start](#quick-start-claude-code--codex--cursor--antigravity) below | [roychowdhuryresearch/BrainLens-Desktop](https://github.com/roychowdhuryresearch/BrainLens-Desktop) |
+<p>
+  <a href="docs/demo/readme/reviewed-trace.png"><img src="docs/demo/readme/reviewed-trace.png" width="410" alt="HUP134 in the full Waveform Reader, with LB10 selected and the Uncertain judgment saved" /></a>
+  <a href="docs/demo/brainlens-friday-review.pptx"><img src="docs/demo/readme/reviewed-slide.png" width="410" alt="The exported PowerPoint slide with the same LB10 waveform, time window and reviewer judgment" /></a>
+</p>
 
-## Quick Start (Claude Code / Codex / Cursor / Antigravity)
+[Open the full Reader image](docs/demo/readme/reviewed-trace.png) · [Download the editable case deck](docs/demo/brainlens-friday-review.pptx)
 
-BrainLens is **vendor-neutral** by design: one canonical Open Agent Skill ([`skills/brainlens/SKILL.md`](skills/brainlens/SKILL.md)) + one standard stdio MCP server (`brainlens-mcp`) that works identically across **Claude Code**, **Codex**, **Cursor**, **Antigravity**, and any other MCP-compatible agent.
+For a study across patients, save a reviewed run’s analysis settings as a group protocol and batch it across a cohort. For an independent second read, freeze an event set, collect separate ratings and inspect the cases where readers disagree. [Reader agreement](docs/reader-agreement.md)
 
-### Option 1 — Ask Your AI Agent to Set Everything Up (Fastest)
+<a name="quick-start-claude-code--codex--cursor--antigravity"></a>
 
-Open **Claude Code**, **Codex**, **Cursor**, or **Antigravity** and paste:
+## Quick Start
+
+BrainLens runs locally with Python 3.11–3.13. To try the bundled synthetic SEEG recording, paste this into **Claude Code, Codex, Cursor or Antigravity**:
 
 ```text
-Clone https://github.com/zyp5511/BrainLens, install ./workbench into a Python 3.11–3.13 environment,
-install the brainlens skill from skills/brainlens/SKILL.md, register the `brainlens` MCP server
-(`brainlens-mcp`) pointing at ./workbench_results, and run a quick check on inputs/synthetic_seeg.edf
-before opening the BrainLens workbench.
+Clone https://github.com/zyp5511/BrainLens and install ./workbench.
+Install the agent skill from skills/brainlens/SKILL.md and connect the
+brainlens-mcp server to ./workbench_results. Open inputs/synthetic_seeg.edf
+in the local workbench and show me the acquired waveform.
 ```
 
-> Want HFO detection (`STE`/`MNI`/`HIL`) and 3-stage ONNX scoring (`artifact`/`spike`/`eHFO`) too? Add:
-> *"Install the PyHFO 4.x package and fetch its pinned ONNX models using the PyHFO Detection and Classification instructions below."*
-
-### Option 2 — Install in 3 Steps (Any Agent / CLI)
+<details>
+<summary><strong>Install manually and connect your MCP client</strong></summary>
 
 ```bash
 # 1) Clone & install BrainLens (Python 3.11–3.13)
@@ -74,13 +71,20 @@ npx skills add zyp5511/BrainLens
 
 # 3) Register the 7-tool MCP server in your agent
 claude mcp add brainlens -- brainlens-mcp --workspace ./workbench_results   # Claude Code
-codex mcp add brainlens -- brainlens-mcp --workspace ./workbench_results    # OpenAI Codex CLI
+codex mcp add brainlens -- brainlens-mcp --workspace "$PWD/workbench_results"  # Codex CLI
 cp .mcp.json.example .mcp.json                                              # Antigravity / Cursor / generic MCP
 ```
 
-> **Single Canonical Skill**: All neurophysiology review guardrails (QC, Nyquist, focal-vs-burst synchrony, role honesty, and per-recording provenance) live in one portable file at [`skills/brainlens/SKILL.md`](skills/brainlens/SKILL.md).
+Launch the workbench and the MCP server with the same workspace. Start a fresh agent session after registering the server.
 
-### Try Asking Your Agent
+In the Reader, **Ask agent** queues the question with the displayed recording, channel and time window. Ask your connected agent to pick up the pending question and reply in the workbench. Its reply appears under the original question.
+
+</details>
+
+To browse the sample, the base installation is enough. For automatic HFO detection or ONNX scoring, add the optional PyHFO engine. [Detection setup](#pyhfo-detection-and-classification)
+
+<details>
+<summary><strong>Example agent requests</strong></summary>
 
 - *"Inspect `inputs/synthetic_seeg.edf`, run screening, and open the top focal candidate in the waveform reader."*
 - *"Screen `inputs/HUP134`, separate focal HFOs from widespread multi-shaft bursts, and check whether the leading contact is consistent across `run-01` and `run-02`."*
@@ -88,42 +92,30 @@ cp .mcp.json.example .mcp.json                                              # An
 
 > Without PyHFO installed, signal inspection, full QC, Pro Waveform Viewer, Triad verification, and case sheets work immediately with `--no-detector` (`detector_enabled=False`).
 
----
+</details>
 
-## Inside the Workbench
+<a name="two-ways-to-use-brainlens"></a>
+<details>
+<summary><strong>Compare this repository with BrainLens Desktop</strong></summary>
 
-BrainLens serves a persistent local web UI (`brainlens-workbench`, light & dark themes, live SSE sync) organized around three focused views:
+| | **BrainLens** (this repository) | **BrainLens Desktop** |
+| --- | --- | --- |
+| Agent | Your own agent over MCP: **Claude Code**, **Codex**, **Cursor** or **Antigravity** | Built into the app; add a model API key in its settings |
+| Runs as | Python package with a local browser workbench and the `brainlens-mcp` server | Electron desktop app |
+| Best for | Co-reviewing a case with the agent you already use, through to MDT case sheets and slides | A standalone review app with the agent inside |
+| Engine | PyHFO 4 (optional `brainlens[pyhfo]` extra) | PyHFO 4, bundled |
+| Get it | [Quick Start](#quick-start-claude-code--codex--cursor--antigravity) below | [roychowdhuryresearch/BrainLens-Desktop](https://github.com/roychowdhuryresearch/BrainLens-Desktop) |
 
-### 1 · Case Triage Overview
-Separates **Focal Candidates (`<5` shafts)** from **Widespread Synchronous Bursts (`≥5` shafts)**, displays unpooled cross-recording consistency (`run-01` vs `run-02`), and runs symmetric sensitivity branch comparisons.
+</details>
 
-<p align="center">
-  <img src="docs/images/workbench-overview.png" alt="BrainLens Case Triage Overview separating 1,147 widespread bursts from 3 focal candidates" width="100%" />
-  <br />
-  <sub>On <code>HUP134/run-01</code>, BrainLens isolates <b>1,147/1,150 (99.7%)</b> raw detections as 5 multi-shaft burst episodes (coral), surfacing the <b>3 focal candidates</b> (emerald) and highlighting <code>LB10</code> as consistent across both runs.</sub>
-</p>
+<a name="7-orthogonal-mcp-tools"></a>
 
-### 2 · Pro Waveform & Clinical Triad Reader
-Synchronized multi-channel SEEG/EEG traces (`All` channels with smooth vertical scroll, shaft-by-shaft or multi-shaft `LB + LC`, `Acquired` vs `Adj. Bipolar`, `Broadband` / `1–70 Hz` / `80–250 Hz` / `250–450 FR` + notch, 2D pan, quantitative caliper, Event Minimap) paired with the **Clinical Triad** (raw trace, ripple/fast-ripple envelope, Morlet dB time-frequency island), **Locked-Y Side-by-Side Quiet Control**, and instant keyboard verdicts (`1` Confirm · `2` Artifact · `3` Uncertain · `C` Clip).
+## Agent tools
 
-<p align="center">
-  <img src="docs/images/workbench-reader.png" alt="BrainLens Pro Waveform & Clinical Triad Reader on HUP134 SEEG" width="100%" />
-  <br />
-  <sub>Obsidian Dark Reading Room inspecting <code>HUP134/run-02</code> on depth shaft <code>LB</code> — zoomed <code>LB10</code> ripple candidate (Peak ~230 Hz, +24.3 dB Morlet island) with synchronized multi-channel context and clinician verdict controls.</sub>
-</p>
+Connect one MCP server, `brainlens-mcp`, to the client you already use. Its seven tools share the same local workspace as the Reader. The accompanying skill describes how to interpret signal quality, reference, sampling limits and reviewer attribution. [Agent skill](skills/brainlens/SKILL.md)
 
-### 3 · 3D Depth Shafts & Interactive MDT Case Sheet
-Interactive 3D contact/shaft map alongside a print-ready Presurgical Evidence Sheet with an **Agent Sync Inbox**—clinicians can highlight text, ask questions, or mark verdicts right on the report while the MCP agent replies inline.
-
-<p align="center">
-  <img src="docs/images/workbench-sheet.png" alt="BrainLens 3D SEEG Shaft Map and Interactive MDT Case Sheet" width="100%" />
-  <br />
-  <sub>3D fsaverage depth-shaft viewer paired with a live, HMAC-verified MDT Case Discussion Sheet, BIDS <code>*_events.tsv</code> export, and real-time Agent Sync Inbox.</sub>
-</p>
-
----
-
-## 7 Orthogonal MCP Tools
+<details>
+<summary><strong>Show the seven MCP tools</strong></summary>
 
 | Tool | Purpose |
 | :--- | :--- |
@@ -135,9 +127,19 @@ Interactive 3D contact/shaft map alongside a print-ready Presurgical Evidence Sh
 | `record_judgment` | Persist deduplicated, role-attributed verdicts (`clinician` / `researcher` / `engineering_rehearsal` / `agent`), clips, clinical questions, source-cited external SOZ/Resected overlays, and external anatomy labels. |
 | `export_or_protocol` | Export per-run MDT Case Discussion Sheets (HTML/PDF), MDT slide decks (PPTX), BIDS `*_events.tsv`, or annotated EDF+ and CSV for EEG readers — with optional de-identification (`deidentify` / `pseudonym`) for sharing. Save Group Protocols, run Multi-Patient Cohorts, freeze review sets, and export reader-agreement reports. |
 
----
+</details>
 
-## Supported Formats & Signal Guardrails
+## Documentation
+
+**Read recordings** · [Large files and admission timelines](docs/long-recordings.md) · [Native vendor formats](docs/vendor-formats.md) · [Reader controls and calibration](docs/reader-conventions.md)
+
+**Review evidence** · [HFO, IED and ictal evidence maps](docs/evidence-map.md) · [Anatomical labels](docs/anatomy-labels.md) · [Independent reader agreement](docs/reader-agreement.md) · [Case slides](docs/mdt-slides.md)
+
+**Run BrainLens** · [Local, Docker and offline installation](docs/deployment.md) · [Display language](docs/i18n.md) · [Release history](CHANGELOG.md)
+
+<a name="supported-formats--signal-guardrails"></a>
+<details>
+<summary><strong>Supported formats, references and signal limits</strong></summary>
 
 | Capability | Behavior |
 | :--- | :--- |
@@ -149,9 +151,11 @@ Interactive 3D contact/shaft map alongside a print-ready Presurgical Evidence Sh
 | **Reference & ranking honesty** | Guards against double-differencing already-bipolar recordings; excludes 0-event channels from top rankings; never pools rates across separate recordings. |
 | **Role & provenance separation** | Clinician verdicts, researcher notes, rehearsal clicks, and AI agent assessments are tracked separately; per-recording provenance is never cross-contaminated across datasets. |
 
----
+</details>
 
-## PyHFO Detection and Classification
+<a name="pyhfo-detection-and-classification"></a>
+<details>
+<summary><strong>PyHFO detection and classification</strong></summary>
 
 PyHFO 4.x is the PyHFO team's packaged engine. BrainLens detects it in the active interpreter and runs it in a separate process. To install detection and prepare all three ONNX classifiers in the active BrainLens environment, run this once with network access.
 
@@ -163,8 +167,9 @@ Until the PyHFO wheel is published on your package index, install the supplied w
 
 The fetch command uses PyHFO's registry to verify the pinned model and spec files. Detection works without classifier weights. After fetching, `brainlens inspect "*"` shows the engine mode, version and available models. Analysis workers use the cache offline. To select a separate PyHFO 4.x environment, use `brainlens configure-engine --python /path/to/venv/bin/python --fetch-models`.
 
-## Advanced & Manual Setup
+</details>
 
+<a name="advanced--manual-setup"></a>
 <details>
 <summary><strong>Advanced / legacy PyHFO source checkout</strong></summary>
 
@@ -282,23 +287,6 @@ workbench_results/
 - **Legacy compatibility**: Existing `BTK_*` / `BRAINTOOLKIT_*` environment variables, `~/.braintoolkit/engine.json`, `*_braintoolkit.json` sidecars, and `X-BTK-Token` headers remain supported as fallbacks.
 
 </details>
-
----
-
-## Documentation
-
-- [`docs/anatomy-labels.md`](docs/anatomy-labels.md) — Importing and displaying external anatomical labels (CSV/TSV/BIDS electrodes) with source and patient-native provenance.
-- [`docs/reader-conventions.md`](docs/reader-conventions.md) — Waveform reader display conventions: sensitivity, screen calibration, timebase, paging, and display filters.
-- [`docs/evidence-map.md`](docs/evidence-map.md) — The multi-biomarker evidence map (focal ripple/FR, ONNX spike, IED candidates) and ictal Epileptogenicity Index computation.
-- [`docs/reader-agreement.md`](docs/reader-agreement.md) — Independent reader review sets, blinding, and inter-rater agreement statistics (percent agreement, Cohen's/Fleiss' κ).
-- [`docs/mdt-slides.md`](docs/mdt-slides.md) — One-click MDT PowerPoint export: deck contents, evidence selection, identity/de-identification rules, and CLI/MCP/HTTP usage.
-- [`docs/i18n.md`](docs/i18n.md) — Workbench display language (EN / 简体中文) and how to add translatable UI text.
-- [`docs/long-recordings.md`](docs/long-recordings.md) — Large and discontinuous (EDF+D) recordings, the trend overview, the admission timeline, and multi-segment analysis.
-- [`docs/vendor-formats.md`](docs/vendor-formats.md) — Native vendor formats (Nihon Kohden, Persyst, EEGLAB, Neuroscan, Curry, GDF, Nicolet, Micromed), companion files, identity masking, and Natus export guidance.
-- [`docs/deployment.md`](docs/deployment.md) — Hospital and air-gapped workstation installation, offline bundles, and Docker deployment.
-- [`CHANGELOG.md`](CHANGELOG.md) — Release history: what was added, changed, and fixed in each version.
-
----
 
 ## Clinical Scope & License
 
