@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import re
 from pathlib import Path
@@ -17,7 +18,7 @@ from .io_signals import (
     is_recording_file,
     recording_stem,
 )
-from .models import PROJECT_ROOT, ProvenanceSpec, ToolkitError, read_json
+from .models import MarkerSpec, PROJECT_ROOT, ProvenanceSpec, ToolkitError, read_json
 
 _GENERIC_FUZZY_PREFIX_TOKENS = frozenset({"raw", "ieeg", "seeg", "eeg", "ecog", "meg", "data", "recording", "signal"})
 _RECORDING_SIDECAR_KEYS = frozenset({
@@ -35,6 +36,72 @@ _BIDS_MOD_SUFFIXES = (
     "_ieeg_raw", "_eeg_raw", "_seeg_raw", "_ecog_raw", "_meg_raw",
     "_ieeg", "_eeg", "_seeg", "_ecog", "_meg",
 )
+
+
+def bids_events_path(recording: Path) -> Path | None:
+    """Pair events by exact recording entities, including acquisition and run."""
+    stem = recording_stem(recording)
+    for suffix in _BIDS_MOD_SUFFIXES:
+        if stem.endswith(suffix):
+            return recording.with_name(stem[:-len(suffix)] + "_events.tsv")
+    return None
+
+
+def read_bids_events(path: Path, duration: float, channel_ids: dict[str, str]) -> tuple[list[MarkerSpec], list[str]]:
+    """Read first-sample-relative BIDS onsets from a registered metadata snapshot."""
+    warnings = []
+    events = []
+    skipped = unknown_duration = 0
+    description = path.with_suffix(".json")
+    delimiter = None
+    if description.is_file():
+        try:
+            metadata = read_json(description)
+        except (UnicodeError, ValueError) as exc:
+            raise ToolkitError("invalid_bids_events", f"Cannot read BIDS events metadata {description.name}.") from exc
+        column = metadata.get("channel") if isinstance(metadata, dict) else None
+        if isinstance(column, dict):
+            delimiter = column.get("Delimiter")
+            if delimiter is not None and (not isinstance(delimiter, str) or not delimiter):
+                raise ToolkitError("invalid_bids_events", "The BIDS channel delimiter must be a nonempty string.")
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        table = csv.DictReader(handle, delimiter="\t")
+        if not {"onset", "duration"}.issubset(table.fieldnames or ()):
+            raise ToolkitError("invalid_bids_events", f"{path.name} requires onset and duration columns.")
+        for row in table:
+            length = (row.get("duration") or "").strip()
+            unspecified_length = length.casefold() in {"", "n/a"}
+            try:
+                start = float(row["onset"] or "")
+                dt = 0.0 if unspecified_length else float(length)
+            except ValueError:
+                skipped += 1
+                continue
+            if (not math.isfinite(start) or not math.isfinite(dt) or not 0 <= start <= duration
+                    or dt < 0 or (start == duration and dt)):
+                skipped += 1
+                continue
+            unknown_duration += int(unspecified_length)
+            label = next((value.strip() for key in ("trial_type", "value")
+                          if (value := row.get(key)) and value.strip().casefold() not in {"", "n/a"}), "event")
+            channel = (row.get("channel") or "").strip()
+            mapped = []
+            if channel and channel.casefold() != "n/a":
+                # Without a BIDS-declared delimiter even punctuation is part of the channel name.
+                for entry in channel.split(delimiter) if delimiter else [channel]:
+                    name = entry.strip()
+                    if name:
+                        mapped.append(channel_ids.get(name, name))
+                if not mapped:
+                    skipped += 1
+                    continue
+            events.append(MarkerSpec(start=start, end=min(duration, start + dt), label=label,
+                                     source="bids_events_tsv", channels=list(dict.fromkeys(mapped))))
+    if skipped:
+        warnings.append(f"{path.name}: skipped {skipped} events outside the supported recording clock or with invalid timing/channels.")
+    if unknown_duration:
+        warnings.append(f"{path.name}: {unknown_duration} events with unspecified duration displayed at onset only.")
+    return events, warnings
 
 
 def _extract_prov_participant_id(doc: Any) -> str | None:
@@ -537,9 +604,10 @@ def _recording_sidecar_dir_sig(
     folder = rec_resolved.parent
     cands: dict[str, tuple[str, Path]] = {}
     if folder.is_dir():
+        events = bids_events_path(rec_resolved)
         for entry in folder.iterdir():
             low = entry.name.lower()
-            if entry.is_file() and (low.endswith(".json") or low.endswith("_channels.tsv")):
+            if entry.is_file() and (low.endswith(".json") or low.endswith("_channels.tsv") or entry == events):
                 e_res = entry.resolve()
                 cands[f"dir:{entry.name}"] = (str(e_res), e_res)
     if stop_root is not None:

@@ -14,6 +14,8 @@ from . import __version__
 from .analytics import compute_overlay_concordance
 from .case_sheet import CaseEvidence, gather_case_evidence, reader_agreement_reports
 from .clinical_display import model_score_labels
+from .deid import shared_frame_name
+from .mdt_morphology import match_description
 from .models import ToolkitError
 from .storage import sanitize_slug
 from .triad_views import render_evidence_card
@@ -264,7 +266,10 @@ def _triad(deck: _Deck, e: CaseEvidence, card: dict) -> None:
     if card.get("interval_seconds"):
         t0, t1 = card["interval_seconds"]
         caption.append(f"Clipped interval   {t0:.3f}–{t1:.3f} s")
-    if ev:
+    if card.get("interval_opinions"):
+        caption.append(f"Reference   {card['reference']} · {card['channel_space']}")
+        caption.extend(f"{op['role']} · {op['author']} · {op['verdict']}" for op in card["interval_opinions"])
+    elif ev:
         if ev.get("start_seconds") is not None:
             caption.append(f"Event onset   {ev['start_seconds']:.3f} s")
         caption.extend(model_score_labels(ev))
@@ -350,7 +355,10 @@ def _limits_and_provenance(deck: _Deck, e: CaseEvidence) -> list[str]:
         ref = s.get("effective_reference_label") or (s.get("effective_reference") or {}).get("mode", "unavailable")
         sel = s.get("selection") or {}
         spatial = s.get("spatial") or {}
-        frame = (f"{spatial.get('coordinate_system')} · {spatial.get('mapped_count')} mapped contacts"
+        frame_name = spatial.get("coordinate_system")
+        if e.display_text:
+            frame_name = shared_frame_name(frame_name, "recorded contact frame")
+        frame = (f"{frame_name} · {spatial.get('mapped_count')} mapped contacts"
                  if spatial.get("available") else "No mapped electrode coordinates.")
         if spatial.get("template"):
             frame += " · TEMPLATE (non-patient-native)"
@@ -402,20 +410,31 @@ def _limits_and_provenance(deck: _Deck, e: CaseEvidence) -> list[str]:
     return warnings
 
 
-def export_mdt_slides(
-    case_slug: str, workspace_dir: str | Path | None = None, primary_run: str = "baseline",
-    comparison_run: str | None = None, clinical_question: str | None = None, max_cards: int = 6,
-    *, deidentify: bool = False, pseudonym: str | None = None,
-) -> dict[str, Any]:
-    """Export an editable 16:9 PowerPoint deck from the same evidence as the case sheet."""
+def _clinical_slides(deck: _Deck, e: CaseEvidence, include_missing: bool) -> None:
+    for recording, snapshot in e.clinical_snapshots.items():
+        context = deck.context(recording)
+        sections = list(snapshot.sections(include_missing))
+        if (include_missing and len(e.rec_models) > 1 and not snapshot.imaging_lines
+                and not snapshot.timing_lines and not snapshot.surface_lines):
+            deck.paragraphs("Imaging and ictal evidence availability", [line for _, lines, _ in sections for line in lines], context)
+            continue
+        for title, lines, images in sections:
+            if images:
+                slide = deck.slide(title, context)
+                for i, (mod, png) in enumerate(images.items()):
+                    deck.picture(slide, {"png_base64": png}, 0.6 + i * 3.1, 2.1, 2.9, 2.9)
+                    deck.text(slide, mod.upper(), 0.6 + i * 3.1, 5.2, 2.9, 0.4, 17)
+                deck.text(slide, "\n".join(lines), 7, 1.7, 5.65, 4.8, 17)
+                deck.notes(slide, "\n".join(lines))
+            elif len(lines) > 1 or len(e.rec_models) == 1 or snapshot.imaging_issue:
+                deck.paragraphs(title, lines, context)
+
+
+def build_mdt_deck(e: CaseEvidence, max_cards: int, *, include_missing=False):
     try:
         deck = _Deck()
     except ImportError as exc:
         raise ToolkitError("slides_dependency_missing", "Install python-pptx>=1.0,<2 to export MDT slides.") from exc
-    if isinstance(max_cards, bool) or not isinstance(max_cards, int) or max_cards < 0:
-        raise ToolkitError("invalid_max_cards", "max_cards must be a non-negative integer.")
-    e = gather_case_evidence(case_slug, workspace_dir, primary_run, comparison_run, clinical_question, max_cards,
-                             deidentify=deidentify, pseudonym=pseudonym, reserve_control=True, first_available_spatial=True)
     deck.display = e.display_text or str
     deck.recording_labels = e.recording_labels
     _title_and_questions(deck, e)
@@ -424,13 +443,39 @@ def export_mdt_slides(
         _leaders(deck, e, recording)
     for card in e.cards:
         _triad(deck, e, card)
+    for row in e.reviewed_intervals:
+        start, end = row["interval_seconds"]
+        lines = [f"{row['channel']}   {start:.5f}–{end:.5f} s",
+                 f"Reference   {row['reference']} · {row['channel_space']}"]
+        for op in row["opinions"]:
+            lines.append(f"{op['role']} · {op['author']} · {op['verdict']}")
+            lines.extend(f"{op['role']} · {op['author']} · {match_description(match, e.recording_labels)}"
+                         for match in op["matches"])
+        deck.paragraphs(row["source_label"], lines, deck.context(row["recording"], row["run_name"] or ""),
+                        detail=f"Recording fingerprint   {row['recording_fingerprint']}")
     _maps(deck, e)
     _agreement(deck, e)
+    _clinical_slides(deck, e, include_missing)
     warnings = _limits_and_provenance(deck, e)
     if max_cards and not any(c.get("view_mode") == "background_control" for c in e.cards):
         warnings.append("No candidate-free control window was available.")
     if not e.spatial_fig and any(b["summary"].get("spatial", {}).get("available") for b in e.bundles.values()):
         warnings.append("The spatial figure could not be rendered.")
+
+    return deck, warnings
+
+
+def export_mdt_slides(
+    case_slug: str, workspace_dir: str | Path | None = None, primary_run: str = "baseline",
+    comparison_run: str | None = None, clinical_question: str | None = None, max_cards: int = 6,
+    *, deidentify: bool = False, pseudonym: str | None = None,
+) -> dict[str, Any]:
+    """Export an editable 16:9 PowerPoint deck from the same evidence as the case sheet."""
+    if isinstance(max_cards, bool) or not isinstance(max_cards, int) or max_cards < 0:
+        raise ToolkitError("invalid_max_cards", "max_cards must be a non-negative integer.")
+    e = gather_case_evidence(case_slug, workspace_dir, primary_run, comparison_run, clinical_question, max_cards,
+                             deidentify=deidentify, pseudonym=pseudonym, reserve_control=True, first_available_spatial=True)
+    deck, warnings = build_mdt_deck(e, max_cards)
 
     exp_dir = e.store.case_dir(e.case_slug) / "exports"
     exp_dir.mkdir(parents=True, exist_ok=True)

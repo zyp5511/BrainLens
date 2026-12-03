@@ -7,7 +7,9 @@ import mimetypes
 import os
 import re
 import secrets
+import select
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -51,6 +53,28 @@ def _export_privacy_options(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(deidentify, bool) or (pseudonym is not None and not isinstance(pseudonym, str)):
         raise ToolkitError("invalid_export_options", "Use a boolean for deidentify and text for the optional pseudonym.")
     return {"deidentify": deidentify, "pseudonym": pseudonym}
+
+
+def _is_connection_closed(conn: Any) -> bool:
+    """Non-blocking peer-disconnect check on a request socket without consuming bytes."""
+    if conn is None:
+        return False
+    try:
+        if conn.fileno() < 0:
+            return True
+        if hasattr(socket, "MSG_DONTWAIT"):
+            try:
+                return conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+            except BlockingIOError:
+                return False
+        ready, _, errored = select.select([conn], [], [conn], 0.0)
+        if errored:
+            return True
+        if not ready:
+            return False
+        return conn.recv(1, socket.MSG_PEEK) == b""
+    except (OSError, ValueError):
+        return True
 
 
 class _ActionTailIndex:
@@ -228,6 +252,9 @@ class WorkbenchHTTPServer:
         self._lock = threading.RLock()
         self._action_cond = threading.Condition()
         self._action_index = _ActionTailIndex(self.store)
+        self._agent_waiters_lock = threading.Lock()
+        self._agent_waiter_seq = 0
+        self._agent_waiters: dict[int, tuple[str | None, Any]] = {}
         self._sse = _SSEHub()
         self._last_sse_ui_seq: int = -1
         self._last_sse_judg_sigs: dict[str, tuple[int, int]] = {}
@@ -326,6 +353,8 @@ class WorkbenchHTTPServer:
                 "recording_spatial_digest",
                 "recording_fingerprints",
                 "evidence_map_digests",
+                "registered_imaging_and_ei",
+                "reviewed_morphology_templates",
             )
             if any(
                 k not in saved_sig
@@ -606,6 +635,8 @@ class WorkbenchHTTPServer:
                     extra_headers: dict[str, str] | None = None,
                 ) -> None:
                     self._send_headers(code, len(body), ctype, extra_headers)
+                    if self.command == "HEAD":
+                        return
                     try:
                         self.wfile.write(body)
                     except (BrokenPipeError, ConnectionResetError):
@@ -686,6 +717,35 @@ class WorkbenchHTTPServer:
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass
 
+                def do_HEAD(self) -> None:
+                    if urlsplit(self.path).path == "/api/video-media":
+                        self.do_GET()
+                    else:
+                        self._send_headers(405, 0, "text/plain", {"Allow": "GET"})
+
+                def _serve_video(self, qs: dict[str, str]) -> None:
+                    from .io_integrity import verify_source_recording_integrity
+                    from .video_stream import video_response
+                    from .video_sync import resolve_video_media
+
+                    origin = self.headers.get("Origin")
+                    if (origin and origin not in srv._allowed_origins()) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                        raise ToolkitError("forbidden_origin", "Open this video in the local workbench.")
+                    case, rec, _ = srv._review_target(qs)
+                    if not all(qs.get(k) for k in ("recording_fingerprint", "sync_id", "segment_id")):
+                        raise ToolkitError("invalid_video_request", "Select a current recording and camera segment.")
+                    media = resolve_video_media(srv.store, case, rec, segment_id=qs["segment_id"],
+                                                expected_fingerprint=qs["recording_fingerprint"], sync_id=qs["sync_id"])
+                    verify_source_recording_integrity(srv.store.load_recording(case, rec))
+                    with video_response(media, self.headers.get("Range")) as (status, length, headers, blocks):
+                        self._send_headers(status, length, media.media_type, headers)
+                        if self.command != "HEAD":
+                            try:
+                                for block in blocks:
+                                    self.wfile.write(block)
+                            except (BrokenPipeError, ConnectionResetError):
+                                pass
+
                 def do_GET(self) -> None:
                     if not self._check_host():
                         self._json(403, {"error": {"code": "forbidden_host", "message": "Disallowed Host header."}})
@@ -735,6 +795,13 @@ class WorkbenchHTTPServer:
                             })
                             return
 
+                        if path == "/api/mdt-package-source":
+                            from .mdt_package import resolve_package_source
+
+                            url = resolve_package_source(srv.store, qs.get("token", ""), qs.get("item", ""))
+                            self._send_headers(303, 0, "text/plain", {"Location": url, "Referrer-Policy": "no-referrer"})
+                            return
+
                         if path == "/api/case-verdicts":
                             cslug = qs.get("case") or ""
                             if not cslug or not srv.store.has_case(cslug):
@@ -763,6 +830,18 @@ class WorkbenchHTTPServer:
                             self._json(200, {"fresh": state == "fresh", "state": state})
                             return
 
+                        if path == "/api/agent-presence":
+                            raw_case = (qs.get("case") or "").strip()
+                            if not raw_case:
+                                self._json(400, {"error": {"code": "missing_case", "message": "Provide a registered case."}})
+                                return
+                            cslug = sanitize_slug(raw_case, fallback="")
+                            if not cslug or cslug != raw_case or not srv.store.has_case(cslug):
+                                self._json(404, {"error": {"code": "case_not_found", "message": f"Case not found: {raw_case}"}})
+                                return
+                            self._json(200, srv._agent_presence(cslug))
+                            return
+
                         if path == "/api/report-actions":
                             since = int(qs.get("since", "0") or "0")
                             only_p = qs.get("pending") in {"1", "true", "yes"}
@@ -786,6 +865,7 @@ class WorkbenchHTTPServer:
                             timeout = max(0.5, min(300.0, float(qs.get("timeout", "120") or "120")))
                             trigger_only = qs.get("trigger_only") in {"1", "true", "yes"}
                             claim = qs.get("claim") in {"1", "true", "yes"}
+                            authenticated_claim = False
                             if claim:
                                 origin = (self.headers.get("Origin") or "").strip()
                                 if origin and origin not in srv._allowed_origins():
@@ -793,9 +873,10 @@ class WorkbenchHTTPServer:
                                 tok = (self.headers.get("X-BrainLens-Token") or self.headers.get("X-BTK-Token") or "").strip()
                                 if not tok or not secrets.compare_digest(tok, srv.auth_token):
                                     raise ToolkitError("unauthorized", "wait?claim=1 requires X-BrainLens-Token.")
+                                authenticated_claim = True
                             consumer = qs.get("consumer") or "agent"
                             lease_sec = float(qs.get("lease_seconds", "180") or "180")
-                            c_filter = qs.get("case") or None
+                            c_filter = (qs.get("case") or "").strip() or None
                             res = srv._wait_for_report_actions(
                                 since_seq=since,
                                 case_slug=c_filter,
@@ -804,12 +885,101 @@ class WorkbenchHTTPServer:
                                 claim=claim,
                                 consumer=consumer,
                                 lease_seconds=lease_sec,
+                                track_presence=authenticated_claim,
+                                client_conn=self.connection,
                             )
                             self._json(200, res)
                             return
 
                         if path == "/api/bootstrap":
                             self._json(200, srv._bootstrap(qs))
+                            return
+
+                        if path == "/api/video-media":
+                            self._serve_video(qs)
+                            return
+
+                        if path in {"/api/video-sync", "/api/video-sync/map"}:
+                            from .video_sync import map_eeg_to_video, map_video_to_eeg, video_sync_info
+
+                            case, rec, _ = srv._review_target(qs)
+                            binding = {"expected_fingerprint": qs.get("recording_fingerprint")}
+                            if path == "/api/video-sync":
+                                result = video_sync_info(srv.store, case, rec, **binding)
+                            else:
+                                if not binding["expected_fingerprint"] or not qs.get("sync_id"):
+                                    raise ToolkitError("invalid_video_request", "Reload the current video synchronization.")
+                                clocks = [key for key in ("eeg_seconds", "video_seconds") if key in qs]
+                                if len(clocks) != 1:
+                                    raise ToolkitError("invalid_video_request", "Select exactly one EEG or video time.")
+                                try:
+                                    seconds = float(qs[clocks[0]])
+                                except ValueError as exc:
+                                    raise ToolkitError("invalid_video_request", "Enter a numeric time in seconds.") from exc
+                                if clocks[0] == "eeg_seconds":
+                                    result = map_eeg_to_video(srv.store, case, rec, seconds, sync_id=qs["sync_id"], **binding)
+                                else:
+                                    if not qs.get("segment_id"):
+                                        raise ToolkitError("invalid_video_request", "Select a camera segment for this frame.")
+                                    result = map_video_to_eeg(srv.store, case, rec, seconds, segment_id=qs["segment_id"],
+                                                              sync_id=qs["sync_id"], **binding)
+                            self._json(200, result)
+                            return
+
+                        if path in {"/api/imaging", "/api/imaging/slices"}:
+                            from .imaging import imaging_info, imaging_slices
+
+                            origin = self.headers.get("Origin")
+                            if (origin and origin not in srv._allowed_origins()) or self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
+                                raise ToolkitError("forbidden_origin", "Cross-origin imaging requests are not allowed.")
+                            case, rec, _ = srv._review_target(qs)
+                            if path == "/api/imaging":
+                                payload = imaging_info(srv.store, case, rec)
+                            else:
+                                world = None
+                                if any(k in qs for k in ("x", "y", "z")):
+                                    try:
+                                        world = [float(qs[k]) for k in ("x", "y", "z")]
+                                    except (KeyError, ValueError) as exc:
+                                        raise ToolkitError("invalid_imaging_registration", "Supply all three RAS coordinates.") from exc
+                                payload = imaging_slices(srv.store, case, rec, registration_id=qs.get("registration_id", ""),
+                                                         contact=qs.get("contact"), world_mm=world)
+                            self._json(200, payload)
+                            return
+
+                        if path in {"/api/review-annotations", "/api/review-annotations/export"}:
+                            from .review_annotations import export_review_annotations_tsv, list_review_annotations
+
+                            origin = self.headers.get("Origin")
+                            if (origin and origin not in srv._allowed_origins()) or self.headers.get("Sec-Fetch-Site") in {"cross-site", "same-site"}:
+                                raise ToolkitError("forbidden_origin", "Cross-origin annotation requests are not allowed.")
+                            case = qs.get("case") or ""
+                            rec = qs.get("recording") or ""
+                            fp = qs.get("recording_fingerprint") or None
+                            if path == "/api/review-annotations":
+                                self._json(200, list_review_annotations(srv.store, case, rec, expected_fingerprint=fp))
+                            else:
+                                exp = export_review_annotations_tsv(
+                                    srv.store,
+                                    case,
+                                    rec,
+                                    include_source_markers=qs.get("include_source_markers") in {"1", "true", "yes"},
+                                    expected_fingerprint=fp,
+                                    write_export_file=False,
+                                )
+                                if qs.get("format") == "tsv":
+                                    safe_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", exp["filename"])
+                                    self._send(
+                                        200,
+                                        exp["tsv_text"].encode("utf-8"),
+                                        "text/tab-separated-values; charset=utf-8",
+                                        extra_headers={
+                                            "X-Content-Type-Options": "nosniff",
+                                            "Content-Disposition": f'attachment; filename="{safe_dl}"',
+                                        },
+                                    )
+                                else:
+                                    self._json(200, exp)
                             return
 
                         if path == "/api/anatomy":
@@ -854,6 +1024,17 @@ class WorkbenchHTTPServer:
                             self._json(status, payload)
                             return
 
+                        if path == "/api/spectrum":
+                            from .reader_spectrum import reader_spectrum
+
+                            # Acquired samples and saved QC only; the blinded allowlist above still applies.
+                            case, rec, run = srv._review_target(qs)
+                            self._json(200, reader_spectrum(
+                                srv.store, case, rec, run_name=run, start_seconds=qs.get("start_seconds"),
+                                end_seconds=qs.get("end_seconds"), channels=qs.get("channels"),
+                                resolution_hz=qs.get("resolution_hz")))
+                            return
+
                         if path == "/api/multichannel":
                             result = compute_multichannel_batch(
                                 srv.store,
@@ -867,6 +1048,9 @@ class WorkbenchHTTPServer:
                                 start_seconds=float(qs.get("start_seconds", "0")),
                                 duration_seconds=float(qs.get("duration_seconds", "8")),
                                 montage=qs.get("montage", "acquired"),
+                                montage_json=qs.get("montage_json"),
+                                reference_pool=qs.get("reference_pool"),
+                                polarity=qs.get("polarity"),
                                 display_filter=qs.get("display_filter", "broadband"),
                                 display_notch=qs.get("display_notch") in {"1", "true", "yes"},
                                 display_lff=qs.get("display_lff"),
@@ -961,12 +1145,13 @@ class WorkbenchHTTPServer:
                                         ".csv": "text/csv; charset=utf-8",
                                         ".edf": "application/octet-stream",
                                         ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                                        ".zip": "application/zip",
                                         ".json": "application/json; charset=utf-8",
                                         ".png": "image/png",
                                         ".svg": "image/svg+xml",
                                     }
                                     ctype = mime_map.get(suf, "application/octet-stream")
-                                    if suf in {".edf", ".csv", ".pptx"}:
+                                    if suf in {".edf", ".csv", ".pptx", ".zip"}:
                                         safe_dl = re.sub(r"[^A-Za-z0-9._-]+", "_", leaf)
                                         with fpath.open("rb") as fh:
                                             self._send_headers(200, os.fstat(fh.fileno()).st_size, ctype, {
@@ -1029,7 +1214,14 @@ class WorkbenchHTTPServer:
                     except ToolkitError as exc:
                         code_map = {
                             "blinded_review": 403,
+                            "annotation_not_found": 404,
+                            "annotation_conflict": 409,
                             "stale_review_set": 409,
+                            "package_source_unavailable": 404,
+                            "stale_video_sync": 409,
+                            "video_source_changed": 409,
+                            "video_fingerprint_mismatch": 409,
+                            "stale_package_source": 409,
                             "stale_run_generation": 409,
                             "run_recording_mismatch": 409,
                             "unauthorized": 401,
@@ -1058,8 +1250,141 @@ class WorkbenchHTTPServer:
                                 "workspace_mismatch",
                                 f"Request belongs to workspace {req_ws!r}, but active server is {srv.store.workspace_id!r}.",
                             )
-                        if self.command == "DELETE" and path != "/api/anatomy":
+                        if self.command == "DELETE" and path not in {"/api/anatomy", "/api/review-annotations"}:
                             self._json(404, {"error": f"Unknown DELETE route: {path}"})
+                            return
+                        if path in {"/api/event-average", "/api/trigger-events/preview", "/api/trigger-events/save"}:
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "Event analysis is unavailable during blinded review.")
+                            if path == "/api/event-average":
+                                from .event_average import event_average
+                                result = event_average(srv.store, body)
+                            else:
+                                from .trigger_events import trigger_events
+                                result = trigger_events(srv.store, body, save=path.endswith("/save"))
+                            self._json(200, result)
+                            return
+                        if path in {
+                            "/api/review-annotations",
+                            "/api/review-annotations/update",
+                            "/api/review-annotations/delete",
+                            "/api/review-annotations/import",
+                            "/api/review-annotations/export",
+                        }:
+                            from .review_annotations import (
+                                create_review_annotation,
+                                delete_review_annotation,
+                                export_review_annotations_tsv,
+                                import_review_annotations_tsv,
+                                update_review_annotation,
+                            )
+
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "Free-label annotations are unavailable during blinded review.")
+                            case = body.get("case")
+                            rec = body.get("recording")
+                            fp = body.get("recording_fingerprint")
+                            if not isinstance(fp, str) or not fp.strip():
+                                raise ToolkitError("run_recording_mismatch", "Reload the recording before modifying annotations.")
+                            rev = body.get("expected_revision")
+                            if self.command == "DELETE" or path == "/api/review-annotations/delete":
+                                res = delete_review_annotation(
+                                    srv.store, case, rec, body.get("id"), expected_fingerprint=fp, expected_revision=rev
+                                )
+                                self._json(200, res)
+                                return
+                            if path == "/api/review-annotations":
+                                res = create_review_annotation(
+                                    srv.store,
+                                    case,
+                                    rec,
+                                    onset=body.get("onset"),
+                                    duration=body.get("duration", 0.0),
+                                    trial_type=body.get("trial_type"),
+                                    channel=body.get("channel"),
+                                    expected_fingerprint=fp,
+                                    expected_revision=rev,
+                                )
+                                self._json(200, res)
+                                return
+                            if path == "/api/review-annotations/update":
+                                res = update_review_annotation(
+                                    srv.store,
+                                    case,
+                                    rec,
+                                    body.get("id"),
+                                    onset=body.get("onset"),
+                                    duration=body.get("duration", 0.0),
+                                    trial_type=body.get("trial_type"),
+                                    channel=body.get("channel"),
+                                    expected_fingerprint=fp,
+                                    expected_revision=rev,
+                                )
+                                self._json(200, res)
+                                return
+                            if path == "/api/review-annotations/import":
+                                res = import_review_annotations_tsv(
+                                    srv.store,
+                                    case,
+                                    rec,
+                                    body.get("tsv_text"),
+                                    expected_fingerprint=fp,
+                                    expected_revision=rev,
+                                )
+                                self._json(200, res)
+                                return
+                            exp = export_review_annotations_tsv(
+                                srv.store,
+                                case,
+                                rec,
+                                include_source_markers=bool(body.get("include_source_markers", False)),
+                                expected_fingerprint=fp,
+                                write_export_file=True,
+                            )
+                            tsv_name = Path(exp["tsv_path"]).name if exp.get("tsv_path") else exp["filename"]
+                            self._json(200, {**exp, "tsv_url": f"/exports/{sanitize_slug(str(case))}/{tsv_name}"})
+                            return
+                        if path == "/api/imaging/register":
+                            from .imaging import register_imaging
+
+                            if "blind_for" in body:
+                                raise ToolkitError("blinded_review", "Image registration is unavailable during blinded review.")
+                            case, rec, _ = srv._review_target(body)
+                            self._json(200, register_imaging(srv.store, case, rec))
+                            return
+
+                        if path == "/api/manual-events":
+                            from .manual_events import save_manual_events
+
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "Manual interval review is unavailable during blinded review.")
+                            result = save_manual_events(srv.store, body.get("case"), body.get("items"), jobs=srv.jobs)
+                            self._json(200, result)
+                            return
+                        if path == "/api/jobs/similar-waveforms":
+                            from .morphology import search_similar
+
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "Similarity search is unavailable during blinded review.")
+                            case, rec, _ = srv._review_target(body)
+                            fp = srv.store.load_recording(case, rec).fingerprint
+                            if not body.get("recording_fingerprint") or body["recording_fingerprint"] != fp:
+                                raise ToolkitError("run_recording_mismatch", "Reload the template waveform before searching.")
+                            def search(progress):
+                                result = search_similar(
+                                    srv.store, case, rec, channel=body.get("channel"),
+                                    start_seconds=body.get("start_seconds"), end_seconds=body.get("end_seconds"),
+                                    target_recordings=body.get("target_recordings"), run_name=body.get("reference_run"),
+                                    min_score=body.get("min_score", 0.75), limit=body.get("limit", 20), progress_cb=progress,
+                                )
+                                if result["template"]["recording_fingerprint"] != fp or (
+                                    body.get("analysis_signature") and
+                                    body["analysis_signature"] != result["template"].get("analysis_signature")
+                                ):
+                                    raise ToolkitError("run_recording_mismatch", "The template recording or montage changed.")
+                                return result
+
+                            self._json(202, srv.jobs.submit("similar_waveforms", f"Waveform search · {rec}", search))
                             return
                         if path == "/api/marker-segments":
                             case, rec, _ = srv._review_target(body)
@@ -1129,6 +1454,9 @@ class WorkbenchHTTPServer:
                             return
 
                         if path == "/api/branch":
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "Branch analysis is unavailable during blinded review.")
+                            srv._verify_target_fingerprint(str(body["target"]), body.get("expected_recording_fingerprint"))
                             out = analyze_case(
                                 target=str(body["target"]),
                                 workspace_dir=srv.store.root,
@@ -1223,6 +1551,29 @@ class WorkbenchHTTPServer:
                             self._json(200, res)
                             return
 
+                        if path == "/api/export-package":
+                            from .mdt_package import export_mdt_package
+
+                            if body.get("blind_for") is not None:
+                                raise ToolkitError("blinded_review", "Conference packages contain shared judgments.")
+                            cslug = sanitize_slug(str(body["case"]))
+                            privacy = _export_privacy_options({"deidentify": True, **body})
+
+                            def _run_package(cb):
+                                cb("render", 0.1, "Building offline MDT package")
+                                exp = export_mdt_package(
+                                    case_slug=cslug, workspace_dir=srv.store.root,
+                                    primary_run=str(body.get("primary_run") or "baseline"),
+                                    comparison_run=body.get("comparison_run"),
+                                    clinical_question=body.get("clinical_question"),
+                                    max_cards=body.get("max_cards", 6), workbench_port=srv.port, **privacy,
+                                )
+                                filename = Path(exp["package_path"]).name
+                                return {**exp, "download_url": f"/exports/{cslug}/{filename}"}
+
+                            self._json(202, srv.jobs.submit("export_mdt_package", "Offline MDT package", _run_package))
+                            return
+
                         if path == "/api/export-slides":
                             from .mdt_slides import export_mdt_slides
 
@@ -1283,6 +1634,30 @@ class WorkbenchHTTPServer:
                             self._json(200, {"ok": True, **res})
                             return
 
+                        if path == "/api/export-bids-channels":
+                            from .qc_draft import export_bids_channels_tsv
+
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "BIDS channel export is unavailable during blinded review.")
+                            cslug = sanitize_slug(str(body["case"]))
+                            exp = export_bids_channels_tsv(
+                                case_slug=cslug,
+                                recording=body.get("recording"),
+                                run_name=body.get("run_name"),
+                                bad_channels=body.get("bad_channels"),
+                                bad_intervals=body.get("bad_intervals"),
+                                include_draft=bool(body.get("include_draft", True)),
+                                expected_recording_fingerprint=body.get("recording_fingerprint"),
+                                workspace_dir=srv.store.root,
+                                **_export_privacy_options(body),
+                            )
+                            tsv_name = Path(exp["tsv_path"]).name
+                            self._json(200, {
+                                **exp,
+                                "tsv_url": f"/exports/{cslug}/{tsv_name}",
+                            })
+                            return
+
                         if path == "/api/export-bids":
                             cslug = sanitize_slug(str(body["case"]))
                             exp = export_bids_events(
@@ -1340,7 +1715,10 @@ class WorkbenchHTTPServer:
                             return
 
                         if path == "/api/jobs/branch":
+                            if "blind_for" in body or "blind_for" in parse_qs(u.query, keep_blank_values=True):
+                                raise ToolkitError("blinded_review", "Branch analysis is unavailable during blinded review.")
                             tgt = str(body["target"])
+                            srv._verify_target_fingerprint(tgt, body.get("expected_recording_fingerprint"))
                             lbl = f"Branch {body.get('run_name') or 'auto'} on {tgt}"
 
                             def _run_br(cb):
@@ -1417,8 +1795,12 @@ class WorkbenchHTTPServer:
                     except ToolkitError as exc:
                         code_map = {
                             "unauthorized": 401,
+                            "blinded_review": 403,
                             "forbidden_origin": 403,
                             "forbidden_host": 403,
+                            "blinded_review": 403,
+                            "annotation_not_found": 404,
+                            "annotation_conflict": 409,
                             "workspace_mismatch": 409,
                             "review_set_exists": 409,
                             "stale_review_set": 409,
@@ -1477,6 +1859,22 @@ class WorkbenchHTTPServer:
         if h is not None:
             h.shutdown()
             h.server_close()
+
+    def _verify_target_fingerprint(self, target: str, expected_fp: Any) -> None:
+        exp = str(expected_fp or "").strip()
+        if not exp:
+            return
+        from .io_readers import resolve_case_target
+
+        spec = resolve_case_target(target, self.store)
+        if spec.get("kind") == "registered_recording":
+            rec = self.store.load_recording(spec["case"], spec["recording"])
+            if rec.fingerprint != exp:
+                raise ToolkitError(
+                    "run_recording_mismatch",
+                    f"Target recording {spec['recording']!r} changed since staging; reload before submitting.",
+                    recording=spec["recording"],
+                )
 
     def _review_target(self, params: dict[str, Any]) -> tuple[str, str, str]:
         case = params.get("case") or ""
@@ -1662,6 +2060,13 @@ class WorkbenchHTTPServer:
             run_summary = annotate_summary_anatomy(run_summary, anatomy, recording=rec_spec)
         recording_doc = rec_spec.model_dump(mode="json") if rec_spec else None
         if recording_doc:
+            if not reader:
+                from .ictal import seizure_onset_markers
+
+                recording_doc["seizure_onsets"] = [
+                    {"start": marker.start, "label": marker.label, "source": marker.source}
+                    for marker in seizure_onset_markers(rec_spec.markers)
+                ]
             matcher = AnatomyMatcher(anatomy)
             order = ChannelDisplayOrder(rec_spec)
             for row in recording_doc["channels"]:
@@ -1673,6 +2078,12 @@ class WorkbenchHTTPServer:
             if (overlay and active_rec and self.store.has_run(active_case, active_rec, active_run))
             else {"available": False}
         )
+
+        qc_state = None
+        if not reader and rec_spec is not None:
+            from .qc_draft import describe_bootstrap_qc_state
+
+            qc_state = describe_bootstrap_qc_state(rec_spec, active_run if active_bundle is not None else None, active_bundle)
 
         return {
             "workspace_id": self.store.workspace_id,
@@ -1707,6 +2118,7 @@ class WorkbenchHTTPServer:
                 "run_analysis_signature": run_asig,
                 "run_analysis_generation_id": run_agen,
                 "run_summary": run_summary,
+                "qc_state": qc_state,
                 "clinical_overlay": overlay,
                 "anatomy_labels": anatomy,
                 "overlay_concordance": overlay_conc,
@@ -2179,6 +2591,54 @@ class WorkbenchHTTPServer:
             "global_pending_count": gmeta["pending_count"],
         }
 
+    def _register_agent_waiter(self, case_slug: str | None, client_conn: Any) -> int:
+        with self._agent_waiters_lock:
+            self._agent_waiter_seq += 1
+            wid = self._agent_waiter_seq
+            self._agent_waiters[wid] = (case_slug, client_conn)
+        self._sse.publish("agent_presence", {})
+        return wid
+
+    def _unregister_agent_waiter(self, waiter_id: int) -> None:
+        with self._agent_waiters_lock:
+            removed = self._agent_waiters.pop(waiter_id, None) is not None
+        if removed and not self._stop_evt.is_set():
+            self._sse.publish("agent_presence", {})
+
+    def _has_active_agent_waiter(self, case_slug: str) -> bool:
+        with self._agent_waiters_lock:
+            snapshot = list(self._agent_waiters.items())
+        stale_ids: list[int] = []
+        listening = False
+        for wid, (scope, conn) in snapshot:
+            if _is_connection_closed(conn):
+                stale_ids.append(wid)
+                continue
+            if scope is None or scope == case_slug:
+                listening = True
+        if stale_ids:
+            removed_any = False
+            with self._agent_waiters_lock:
+                for wid in stale_ids:
+                    if self._agent_waiters.pop(wid, None) is not None:
+                        removed_any = True
+            if removed_any and not self._stop_evt.is_set():
+                self._sse.publish("agent_presence", {})
+                with self._action_cond:
+                    self._action_cond.notify_all()
+        return listening
+
+    def _agent_presence(self, case_slug: str) -> dict[str, Any]:
+        cslug = sanitize_slug(case_slug)
+        acts = self._action_index.query(case_slug=cslug, only_pending=True, limit=1)
+        return {
+            "case": cslug,
+            "workspace_id": self.store.workspace_id,
+            "listening": self._has_active_agent_waiter(cslug),
+            "pending_count": int(acts["pending_count"]),
+            "claimed_count": int(acts["claimed_count"]),
+        }
+
     def _wait_for_report_actions(
         self,
         *,
@@ -2189,6 +2649,8 @@ class WorkbenchHTTPServer:
         claim: bool = False,
         consumer: str = "agent",
         lease_seconds: float = 180.0,
+        track_presence: bool = False,
+        client_conn: Any = None,
     ) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_seconds
 
@@ -2276,15 +2738,28 @@ class WorkbenchHTTPServer:
         hit = _check_outside_lock()
         if hit is not None:
             return hit
-        while not self._stop_evt.is_set():
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                break
-            with self._action_cond:
-                self._action_cond.wait(timeout=min(1.0, rem))
-            hit = _check_outside_lock()
-            if hit is not None:
-                return hit
+        if not self._stop_evt.is_set() and not _is_connection_closed(client_conn):
+            waiter_id: int | None = None
+            if track_presence:
+                presence_scope = sanitize_slug(case_slug, fallback="") if (case_slug and case_slug.strip()) else None
+                waiter_id = self._register_agent_waiter(presence_scope, client_conn)
+            try:
+                while not self._stop_evt.is_set():
+                    if _is_connection_closed(client_conn):
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    with self._action_cond:
+                        self._action_cond.wait(timeout=min(1.0, rem))
+                    if self._stop_evt.is_set() or _is_connection_closed(client_conn):
+                        break
+                    hit = _check_outside_lock()
+                    if hit is not None:
+                        return hit
+            finally:
+                if waiter_id is not None:
+                    self._unregister_agent_waiter(waiter_id)
 
         cur = self._action_index.query(case_slug=case_slug, only_pending=True, include_claimed=False, limit=1, consumer=consumer)
         return {

@@ -401,6 +401,28 @@ class MarkerSpec(StrictModel):
         return self
 
 
+class SpatialAlignment(StrictModel):
+    from_frame: str = Field(min_length=1)
+    to_frame: str = Field(min_length=1)
+    from_units: Literal["m", "cm", "mm"] = "mm"
+    to_units: Literal["m", "cm", "mm"] = "mm"
+    matrix: list[list[float]]
+    method: str = Field(min_length=1)
+    bundle_id: str | None = None
+    template_surface_paths: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def _affine(self):
+        import numpy as np
+
+        transform = np.asarray(self.matrix)
+        if transform.shape != (4, 4) or not np.allclose(transform[3], [0, 0, 0, 1], rtol=0, atol=1e-10):
+            raise ValueError("A spatial transform must be a homogeneous 4 by 4 affine matrix.")
+        if np.linalg.cond(transform[:3, :3]) > 1e10:
+            raise ValueError("A spatial transform must have an invertible linear part.")
+        return self
+
+
 class SpatialSpec(StrictModel):
     coordinate_system: str = Field(min_length=1)
     units: Literal["m", "cm", "mm"]
@@ -408,6 +430,30 @@ class SpatialSpec(StrictModel):
     source: str
     template: bool = False
     surface_path: str | None = None
+    surface_coordinate_system: str | None = None
+    surface_units: Literal["m", "cm", "mm"] | None = None
+    alignment: SpatialAlignment | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_spatial(self, handler):
+        # Existing run signatures hash the former five spatial fields verbatim.
+        fields = handler(self)
+        for name in ("surface_coordinate_system", "surface_units", "alignment"):
+            if fields.get(name) is None:
+                fields.pop(name, None)
+        return fields
+
+    @model_validator(mode="after")
+    def _surface_frame(self):
+        if self.alignment is not None:
+            expected = (self.coordinate_system, self.units, self.surface_coordinate_system, self.surface_units)
+            observed = (self.alignment.from_frame, self.alignment.from_units, self.alignment.to_frame, self.alignment.to_units)
+            if observed != expected:
+                raise ValueError("Surface alignment endpoints must match contact and surface frames and units.")
+        elif ((self.surface_coordinate_system and self.surface_coordinate_system != self.coordinate_system)
+              or (self.surface_units and self.surface_units != self.units)):
+            raise ValueError("Different contact and surface frames or units require an explicit alignment.")
+        return self
 
 
 class ProvenanceSpec(StrictModel):

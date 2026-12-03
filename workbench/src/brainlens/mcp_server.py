@@ -53,12 +53,16 @@ def get_workspace_root() -> Path:
     return _WORKSPACE_ROOT
 
 
+def _tool_error(exc: ToolkitError) -> dict[str, Any]:
+    return {"error": True, "code": exc.code, "message": exc.message, "details": exc.details}
+
+
 def _wrap_call(fn, *args, **kwargs) -> dict[str, Any]:
     with agent_identity_scope():
         try:
             result = fn(*args, **kwargs)
         except ToolkitError as exc:
-            result = {"error": True, "code": exc.code, "message": exc.message, "details": exc.details}
+            result = _tool_error(exc)
         except Exception as exc:
             result = {"error": True, "code": "unexpected_error", "message": str(exc)}
         try:
@@ -303,6 +307,13 @@ def query_evidence(
     measure: str = "ripple",
     epoch_seconds: float = 10,
     text: str | None = None,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    target_recordings: list[str] | None = None,
+    reference_run: str | None = None,
+    min_score: float = 0.75,
+    limit: int = 20,
+    blind_for: str | None = None,
 ) -> dict[str, Any]:
     """Query focal vs widespread-burst rankings, sensitivity branch diffs, cross-recording concordance, or control windows.
 
@@ -321,9 +332,14 @@ def query_evidence(
     - 'timeline': admission-relative file boundaries, pieces, gaps and markers. Filter marker labels with `text`.
     - 'trends': quantitative navigation overview for one recording. Choose a band, rms, line_length or hfo_rate
       with `measure`, a 2–60 s `epoch_seconds`, and the HFO source run with `run_a`. Peaks use the original epochs.
+    - 'similar_waveforms': search a selected channel and recording-relative interval for repeated morphology.
+      Specify start_seconds, end_seconds and optionally target_recordings within the same case.
+      Leave reference_run unset for acquired signals. Matches are unreviewed navigation candidates.
     """
     def _impl() -> dict[str, Any]:
         ws = get_workspace_root()
+        if mode == "similar_waveforms" and blind_for is not None:
+            raise ToolkitError("blinded_review", "Similarity search is unavailable during blinded review.")
         res = query_case(
             target=target,
             workspace_dir=ws,
@@ -339,8 +355,10 @@ def query_evidence(
             epoch_seconds=epoch_seconds,
             text=text,
             progress_cb=_current_progress_cb(),
+            start_seconds=start_seconds, end_seconds=end_seconds, target_recordings=target_recordings,
+            reference_run=reference_run, min_score=min_score, limit=limit,
         )
-        if mode in {"timeline", "trends"}:
+        if mode in {"timeline", "trends", "similar_waveforms"}:
             # Report actions have absolute submission timestamps. These two projections
             # expose only relative clocks, including dates typed into marker text.
             return res
@@ -360,7 +378,7 @@ def query_evidence(
         return res
 
     result = _wrap_call(_impl)
-    if mode in {"timeline", "trends"}:
+    if mode in {"timeline", "trends", "similar_waveforms"}:
         return scrub_navigation_dates(result)
     return result
 
@@ -420,13 +438,17 @@ def open_workbench(
     claim: bool = True,
     consumer: str = "agent",
     start_seconds: float | None = None,
+    workspace_id: str | None = None,
 ) -> dict[str, Any]:
     """Start, focus, or sync with the persistent Clinical SEEG Workbench UI and interactive MDT Case Sheet.
+
+    Pass the originating workspace_id with a Reader handoff to bind the lookup and reply to that workspace.
 
     `action`:
     - 'focus': live-navigate open tabs. Supply a recording slug or recording_id and start_seconds to open the Reader.
     - 'open': also launch the URL in the user's desktop browser
-    - 'status': return the current UI state and pending_report_actions from the reader, timeline and MDT Case Sheet.
+    - 'status': return workspace_id, current UI state and pending_report_actions from the reader, timeline and MDT Case Sheet.
+      Pass action_ids to retrieve specific queued questions, including ones beyond the default 30-item page.
       Questions can precede analysis. Use their saved case, source, role and optional recording, recording_id,
       run_name, channel, start_seconds, end_seconds and marker. All bounds are true seconds within one recording.
       A selected marker carries its label, start_seconds and end_seconds. A case-wide timeline question has no recording.
@@ -434,6 +456,14 @@ def open_workbench(
     - 'resolve_actions': resolve the specified case and action_ids with an optional agent_reply shown next to the question.
     - 'wait_action': wait for a co-review question or notification for up to wait_timeout seconds (auto-claim with claim=True).
     """
+    ws = get_workspace_root()
+    if workspace_id is not None and workspace_id != WorkbenchStore(ws, create_dirs=False).workspace_id:
+        # No patient data is needed, including for scrubbing this fixed error message.
+        return _tool_error(ToolkitError(
+            "workspace_mismatch",
+            "The connected BrainLens workspace does not match this request. Connect to the originating workspace and retry.",
+        ))
+
     def _post_live(url: str, token: str | None, payload: dict[str, Any], timeout: float = 4.0) -> dict[str, Any] | None:
         if not token or not is_loopback_http_url(url):
             return None
@@ -457,7 +487,6 @@ def open_workbench(
                 f"Unsupported open_workbench action {action!r}; choose one of {sorted(valid_actions)}.",
             )
 
-        ws = get_workspace_root()
         store = WorkbenchStore(ws, create_dirs=(action != "status"))
         cslug_opt = sanitize_slug(case) if case else None
         if case and action in {"status", "wait_action", "resolve_actions"} and QUESTION_CASE_REF.fullmatch(case):
@@ -478,6 +507,7 @@ def open_workbench(
                         str(info["url"]).rstrip("/") + "/api/report-actions/resolve",
                         info.get("auth_token"),
                         {
+                            "workspace_id": store.workspace_id,
                             "case": cslug_opt,
                             "action_ids": ids,
                             "agent_reply": agent_reply or "",
@@ -500,13 +530,17 @@ def open_workbench(
         if action == "status":
             # Strictly read-only: probe running server metadata without spawning a server or mutating ui_state!
             ui = store.load_ui_state()
+            requested_ids = set(action_ids or [])
             inbox = store.load_report_actions(
                 case_slug=cslug_opt,
                 only_pending=True,
                 include_claimed=True,
-                limit=30,
+                limit=0 if requested_ids else 30,
                 consumer=consumer or "agent",
             )
+            rows = inbox["actions"]
+            if requested_ids:
+                rows = [row for row in rows if row["id"] in requested_ids]
             running_url: str | None = None
             running_pid: int | None = None
             meta_file = store.root / "workbench_server.json"
@@ -524,13 +558,14 @@ def open_workbench(
                     running_url = None
             return {
                 "url": running_url,
+                "workspace_id": store.workspace_id,
                 "server_running": running_url is not None,
                 "pid": running_pid,
                 "ui_state": ui,
                 "pending_action_count": inbox["pending_count"],
                 "claimed_action_count": inbox["claimed_count"],
                 "latest_action_seq": inbox["latest_seq"],
-                "pending_report_actions": inbox["actions"],
+                "pending_report_actions": rows,
             }
 
         srv_info = ensure_workbench_server(workspace_dir=ws)
@@ -782,7 +817,7 @@ def record_judgment(
 
 @_threaded_tool()
 def export_or_protocol(
-    action: Literal["export_case_sheet", "export_mdt_slides", "export_bids_events", "export_edf_annotations", "save_protocol", "list_protocols", "run_cohort", "create_review_set", "export_agreement_report"] = "export_case_sheet",
+    action: Literal["export_case_sheet", "export_mdt_slides", "export_mdt_package", "export_bids_events", "export_edf_annotations", "save_protocol", "list_protocols", "run_cohort", "create_review_set", "export_agreement_report"] = "export_case_sheet",
     case: str | None = None,
     recording: str | None = None,
     primary_run: str = "baseline",
@@ -802,12 +837,16 @@ def export_or_protocol(
     seed: int | None = None,
     readers: list[str] | None = None,
     max_cards: int = 6,
+    workbench_port: int = 8765,
+    identified_local: bool = False,
 ) -> dict[str, Any]:
     """Export an MDT case sheet or presentation, BIDS events, or EEG reader annotations, manage protocols, or run a cohort batch.
 
     `action`:
     - 'export_case_sheet': export self-contained MDT HTML sheet with focal vs burst tables, ONNX metrics, 3D spatial figure & Triad cards
     - 'export_mdt_slides': export a PowerPoint deck for the primary run with up to max_cards Clinical Triad figures.
+    - 'export_mdt_package': export an offline ZIP of HTML and editable slides. Defaults to deidentified.
+      Use identified_local=True for a local identified ZIP. Set workbench_port for original-waveform links.
     - 'export_bids_events': export BIDS-compliant *_events.tsv + *_events.json sidecar
     - 'export_edf_annotations': export annotation CSV and provenance JSON for one recording/run, plus an
       annotated EDF+ copy for EDF sources. Set exclude_widespread_bursts=False to include widespread bursts.
@@ -817,7 +856,7 @@ def export_or_protocol(
     - 'create_review_set': freeze all events or a stratified sample for one recording. Supply review_set as the name.
     - 'export_agreement_report': write agreement statistics and provenance to JSON and event ratings and disagreements to CSV.
 
-    Export files retain clinical identity by default. Set deidentify=True to share a case sheet, slide deck, BIDS events,
+    Standalone exports retain clinical identity by default. Offline packages use sharing labels by default. Set deidentify=True to share a case sheet, slide deck, BIDS events,
     or annotated EDF/CSV under an optional pseudonym. MCP responses always mask native header identity.
     """
     def _impl() -> dict[str, Any]:
@@ -871,7 +910,7 @@ def export_or_protocol(
                 pseudonym=pseudonym,
                 workspace_dir=ws,
             )
-        if action in {"export_case_sheet", "export_mdt_slides"}:
+        if action in {"export_case_sheet", "export_mdt_slides", "export_mdt_package"}:
             exporter = export_case_sheet
             options = {}
             if action == "export_mdt_slides":
@@ -879,13 +918,20 @@ def export_or_protocol(
 
                 exporter = export_mdt_slides
                 options["max_cards"] = max_cards
+            elif action == "export_mdt_package":
+                from .mdt_package import export_mdt_package
+
+                if identified_local and deidentify:
+                    raise ToolkitError("invalid_export_options", "Choose either identified_local or deidentify.")
+                exporter = export_mdt_package
+                options.update(max_cards=max_cards, workbench_port=workbench_port)
             return exporter(
                 case_slug=sanitize_slug(case),
                 workspace_dir=ws,
                 primary_run=primary_run,
                 comparison_run=comparison_run,
                 clinical_question=clinical_question,
-                deidentify=deidentify,
+                deidentify=(not identified_local) if action == "export_mdt_package" else deidentify,
                 pseudonym=pseudonym,
                 **options,
             )

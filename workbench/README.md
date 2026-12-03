@@ -23,7 +23,7 @@ pip install "brainlens[pyhfo]" && brainlens configure-engine --fetch-models
 brainlens inspect "*"
 ```
 
-With the pre-release wheel, run `pip install "./workbench[pyhfo]" build/pyhfo-4.0.0-py3-none-any.whl` from the repository root, then run the fetch command. To select a separate package interpreter, pass `--python /path/to/venv/bin/python` to `configure-engine`.
+If you obtained the PyHFO 4 wheel separately, run `pip install "./workbench[pyhfo]" /path/to/pyhfo-4.0.0-py3-none-any.whl` from the repository root, then run the fetch command. To select a separate package interpreter, pass `--python /path/to/venv/bin/python` to `configure-engine`.
 
 #### Advanced / legacy source engine
 

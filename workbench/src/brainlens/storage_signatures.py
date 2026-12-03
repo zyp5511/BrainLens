@@ -272,4 +272,14 @@ class CaseSignatureMixin:
                 maps[r] = doc["evidence_digest"]
         if maps:
             signature["evidence_map_digests"] = maps
+        from .mdt_clinical_evidence import clinical_evidence_signatures
+
+        clinical = clinical_evidence_signatures(self, cslug)
+        if clinical:
+            signature["registered_imaging_and_ei"] = clinical
+        from .mdt_morphology import reviewed_match_digest
+
+        match_digest = reviewed_match_digest(cslug, judgments, binding_ctx)
+        if match_digest:
+            signature["reviewed_morphology_templates"] = match_digest
         return signature

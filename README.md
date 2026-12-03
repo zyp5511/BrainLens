@@ -6,7 +6,7 @@
 
 <p><a href="docs/demo/readme/brainlens.mp4"><img src="docs/demo/readme/brainlens.gif" width="100%" alt="The complete BrainLens workbench, from the case overview through waveform review to the electrode map and case report" /></a></p>
 
-Recorded on the public HUP134 dataset using a development build. [Watch the 42-second demo](docs/demo/readme/brainlens.mp4) · [Full launch walkthrough](https://github.com/user-attachments/assets/f7095cbc-efe1-4ee4-bf7a-d2962b82e8f0) · [Public recordings and credits](docs/demo/README.md#data-provenance--credits)
+[Watch the 42-second demo](docs/demo/readme/brainlens.mp4) · [Full launch walkthrough](https://github.com/user-attachments/assets/f7095cbc-efe1-4ee4-bf7a-d2962b82e8f0) · [Public recordings and credits](docs/demo/README.md#data-provenance--credits)
 
 <a name="why-brainlens"></a>
 
@@ -71,13 +71,13 @@ npx skills add zyp5511/BrainLens
 
 # 3) Register the 7-tool MCP server in your agent
 claude mcp add brainlens -- brainlens-mcp --workspace ./workbench_results   # Claude Code
-codex mcp add brainlens -- brainlens-mcp --workspace "$PWD/workbench_results"  # Codex CLI
+# Codex loads .codex/config.toml when this checkout is trusted.
 cp .mcp.json.example .mcp.json                                              # Antigravity / Cursor / generic MCP
 ```
 
-Launch the workbench and the MCP server with the same workspace. Start a fresh agent session after registering the server.
+In a trusted Codex checkout, the project launcher binds to `workbench_results` at the repository root. Set `BRAINLENS_WORKSPACE` to use the same results directory as a separately launched Workbench. Start a fresh Codex session after changing its MCP configuration.
 
-In the Reader, **Ask agent** queues the question with the displayed recording, channel and time window. Ask your connected agent to pick up the pending question and reply in the workbench. Its reply appears under the original question.
+In the Reader, **Ask agent** queues the question with the displayed recording, channel and time window. **Agent listening** means a consumer is waiting for questions in this case. If a question stays queued, use **Copy for agent** on that question and paste the request into the connected chat. Its reply appears under the original question.
 
 </details>
 
@@ -121,19 +121,19 @@ Connect one MCP server, `brainlens-mcp`, to the client you already use. Its seve
 | :--- | :--- |
 | `inspect_case` | Discover workspace cases/inputs, PyHFO engine health, recording headers, shafts, 3D coordinates, and per-recording provenance; import external anatomy sidecars (with source & patient-native flag) for registered cases. |
 | `analyze_case` | Run full-coverage QC, zero-phase SOS prep, PyHFO detection (`STE`/`MNI`/`HIL`), cross-shaft synchrony stratification, and optional ONNX scoring with immutable stage caching. |
-| `query_evidence` | Retrieve focal vs burst rankings, symmetric branch sensitivity diffs, unpooled cross-recording concordance, quiet control windows, overlay concordance, cohort summaries, per-contact evidence maps (descriptive convergence), ictal EI (`epileptogenicity`), reader agreement over frozen review sets, per-channel trend overviews (`trends`) and the admission timeline across files (`timeline`). |
+| `query_evidence` | Retrieve focal vs burst rankings, symmetric branch sensitivity diffs, unpooled cross-recording concordance, quiet control windows, overlay concordance, cohort summaries, per-contact evidence maps (descriptive convergence), ictal EI (`epileptogenicity`), reader agreement over frozen review sets, waveform similarity searches (`similar_waveforms`), per-channel trend overviews (`trends`) and the admission timeline across files (`timeline`). |
 | `render_evidence_card` | Export publication-grade 3-panel Clinical Triad PNGs (`top_focal`, `top_burst`, `control`, or explicit `ev_XXXX`), 2-panel 3D/Axial SEEG spatial figures, per-contact evidence-map heatmaps, and ictal EI figures. |
 | `open_workbench` | Launch/focus the local Workbench UI, navigate open tabs via SSE, read/resolve clinician annotations on the MDT Case Sheet, or wait in Co-Review standby (`wait_action`). |
 | `record_judgment` | Persist deduplicated, role-attributed verdicts (`clinician` / `researcher` / `engineering_rehearsal` / `agent`), clips, clinical questions, source-cited external SOZ/Resected overlays, and external anatomy labels. |
-| `export_or_protocol` | Export per-run MDT Case Discussion Sheets (HTML/PDF), MDT slide decks (PPTX), BIDS `*_events.tsv`, or annotated EDF+ and CSV for EEG readers — with optional de-identification (`deidentify` / `pseudonym`) for sharing. Save Group Protocols, run Multi-Patient Cohorts, freeze review sets, and export reader-agreement reports. |
+| `export_or_protocol` | Export per-run MDT Case Discussion Sheets (HTML/PDF), MDT slide decks (PPTX), offline MDT case packages, BIDS `*_events.tsv`, or annotated EDF+ and CSV for EEG readers — with optional de-identification (`deidentify` / `pseudonym`) for sharing. Save Group Protocols, run Multi-Patient Cohorts, freeze review sets, and export reader-agreement reports. |
 
 </details>
 
 ## Documentation
 
-**Read recordings** · [Large files and admission timelines](docs/long-recordings.md) · [Native vendor formats](docs/vendor-formats.md) · [Reader controls and calibration](docs/reader-conventions.md)
+**Read recordings** · [Large files and admission timelines](docs/long-recordings.md) · [Native vendor formats](docs/vendor-formats.md) · [Reader controls and calibration](docs/reader-conventions.md) · [Synchronized video](docs/video-sync.md)
 
-**Review evidence** · [HFO, IED and ictal evidence maps](docs/evidence-map.md) · [Anatomical labels](docs/anatomy-labels.md) · [Independent reader agreement](docs/reader-agreement.md) · [Case slides](docs/mdt-slides.md)
+**Review evidence** · [HFO, IED and ictal evidence maps](docs/evidence-map.md) · [MRI and CT views](docs/imaging.md) · [Anatomical labels](docs/anatomy-labels.md) · [Independent reader agreement](docs/reader-agreement.md) · [Case slides and offline packages](docs/mdt-slides.md)
 
 **Run BrainLens** · [Local, Docker and offline installation](docs/deployment.md) · [Display language](docs/i18n.md) · [Release history](CHANGELOG.md)
 
@@ -163,7 +163,7 @@ PyHFO 4.x is the PyHFO team's packaged engine. BrainLens detects it in the activ
 pip install "brainlens[pyhfo]" && brainlens configure-engine --fetch-models
 ```
 
-Until the PyHFO wheel is published on your package index, install the supplied wheel together with this checkout using `pip install "./workbench[pyhfo]" build/pyhfo-4.0.0-py3-none-any.whl`, then run `brainlens configure-engine --fetch-models`.
+If you obtained the PyHFO 4 wheel separately, install it from the repository root with `pip install "./workbench[pyhfo]" /path/to/pyhfo-4.0.0-py3-none-any.whl`, then run `brainlens configure-engine --fetch-models`. The [source-checkout instructions](#advanced--manual-setup) cover the pinned upstream alternative.
 
 The fetch command uses PyHFO's registry to verify the pinned model and spec files. Detection works without classifier weights. After fetching, `brainlens inspect "*"` shows the engine mode, version and available models. Analysis workers use the cache offline. To select a separate PyHFO 4.x environment, use `brainlens configure-engine --python /path/to/venv/bin/python --fetch-models`.
 

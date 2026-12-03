@@ -35,6 +35,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+imaging = ["nibabel>=5,<6", "pillow>=9"]
 pyhfo = ["pyhfo>=4,<5"]
 micromed = ["neo>=0.14,<1"]
 dev = [

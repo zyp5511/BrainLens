@@ -420,6 +420,6 @@
     50.7591224309559
    ]
   },
-  "source": "OpenNeuro ds004100 v1.1.3 sub-HUP134 ses-presurgery acq-seeg space-fsaverage electrodes.tsv (sha256 98fc10ecb6c84ed2350a77b5b191cd55d03beff9a89451a3ff8e65f0a9c58d1f). Patient contacts as published in the fsaverage TEMPLATE frame, not patient anatomy. ENGINEERING UNITS CORRECTION (Engineering reviewer, 2026-11-02): coordsystem.json declares 'm', but all 83 finite coordinates have magnitudes 20.8-75.8, impossible in metres for a head and consistent with FreeSurfer millimetres; values are kept unchanged and declared mm. No registration, frame conversion or surface is applied; no anatomy is inferred from labels."
+  "source": "OpenNeuro ds004100 v1.1.3 sub-HUP134 ses-presurgery acq-seeg space-fsaverage electrodes.tsv (sha256 98fc10ecb6c84ed2350a77b5b191cd55d03beff9a89451a3ff8e65f0a9c58d1f). coordsystem.json names fsaverage and metres; the dataset README describes ICBM152 MNI. The 83 published triplets have Euclidean norms of 22.39 to 88.52 in the file's numeric units. Engineering reviewer (2026-11-02) retained the published numbers and assumed fsaverage millimetres for template navigation. Patient geometry and distances remain unverified. The contact triplets were copied without registration or frame conversion. Electrode labels identify channels."
  }
 }

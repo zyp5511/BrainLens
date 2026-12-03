@@ -419,33 +419,47 @@ def test_unanalysed_questions_preserve_scope_mask_identity_and_resolve(tmp_path,
         srv.stop()
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js is required to replay reader requests")
-def test_cursor_click_wins_over_overlapping_triad_refresh():
-    # Run the reader's actual request/commit path with deferred network responses.
-    # The CDP test exercises hit testing and drafts; this one forces the rare response order.
+def _replay_triad_requests(scenario):
+    if not shutil.which("node"):
+        pytest.skip("Node.js is required to replay reader requests")
     program = """
 const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
 const app = fs.readFileSync(process.argv[1], 'utf8');
 const loadFunction = app.slice(app.indexOf('  async function loadTriadCanvas('),
                                app.indexOf('  function updateVerdictPanel('));
 const st = { caseSlug: 'case', recording: 'rec', runName: 'baseline', channel: 'LB1',
-             triadReqSeq: 0, triadSpan: 0.6 };
+             triadReqSeq: 0, triadSpan: 0.6, identityRevision: 1,
+             active: {recording_spec: {fingerprint: "rec-fp"}, run_analysis_signature: "signature",
+                      run_analysis_generation_id: "generation"} };
 const requests = [];
 function getJSON(path, params) {
   assert.equal(path, '/api/triad');
   return new Promise(resolve => {
     requests.push({params, finish() {
       resolve({case: params.case, recording: params.recording, run_name: params.run_name,
-               channel_name: params.channel,
+               channel_name: params.channel, recording_fingerprint: 'rec-fp',
+               analysis_signature: 'signature', analysis_generation_id: 'generation',
                window_seconds: [params.center_seconds - 0.3, params.center_seconds + 0.3]});
     }});
   });
 }
-const env = {st, getJSON, setTimeout, clearTimeout};
+const videoTimes = [];
+const env = {st, getJSON, setTimeout, clearTimeout, videoPanel: {align(time) { videoTimes.push(time); }},
+             currentVideoEegTime: () => st.manualCursorTarget.centerSeconds};
 for (const name of ['setVerdictButtonsBusy', 'windowDraftToken', 'swapNoteDraftForItem', 'updateVerdictPanel',
                     'drawTriad', 'drawMultichannel', 'drawReaderMinimap']) env[name] = () => {};
 const load = vm.runInNewContext(loadFunction + '\\nloadTriadCanvas', env);
+const synced = vm.runInNewContext(app.slice(app.indexOf('  function isRenderedTriadSynced('),
+                                  app.indexOf('  function hasOpenModal(')) + '\\nisRenderedTriadSynced', env);
 (async () => {
+""" + scenario + """
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+    subprocess.run([shutil.which("node"), "-e", program, SRC_DIR / "brainlens/assets/app.js"], check=True)
+
+
+def test_cursor_click_wins_over_overlapping_triad_refresh():
+    _replay_triad_requests("""
   const first = load({eventId: '', centerSeconds: 6.755});
   requests[0].finish();
   await first;
@@ -458,6 +472,40 @@ const load = vm.runInNewContext(loadFunction + '\\nloadTriadCanvas', env);
   await click;
   assert.equal(requests[2].params.center_seconds, 7.805);
   assert.equal(st.triadData.channel_name, 'LB2');
-})();
-"""
-    subprocess.run([shutil.which("node"), "-e", program, SRC_DIR / "brainlens/assets/app.js"], check=True)
+  assert.deepEqual(videoTimes, [6.755, 7.805]);
+""")
+
+
+def test_cursor_clip_available_during_identical_refresh_only():
+    _replay_triad_requests("""
+  const first = load({eventId: '', centerSeconds: 6.755});
+  requests[0].finish();
+  await first;
+  const refresh = load();
+  assert.equal(synced(), true, 'Clip must keep its exact displayed target while SSE repeats the request');
+  requests[1].finish();
+  await refresh;
+  for (const [field, alternate] of [['caseSlug', 'case-b'], ['recording', 'rec-b'], ['runName', 'rerun'],
+         ['identityRevision', 2], ['sourceOnly', true]]) {
+    const original = st[field];
+    st[field] = alternate;
+    load({eventId: '', centerSeconds: 6.755});
+    assert.equal(synced(), false, field);
+    st[field] = original;
+  }
+  for (const [object, field] of [[st.active.recording_spec, 'fingerprint'], [st.active, 'run_analysis_signature'],
+          [st.active, 'run_analysis_generation_id']]) {
+    const original = object[field];
+    object[field] = 'replacement';
+    load({eventId: '', centerSeconds: 6.755});
+    assert.equal(synced(), false, field);
+    object[field] = original;
+  }
+  load({eventId: '', centerSeconds: 6.756});
+  assert.equal(synced(), false, 'nearby cursor');
+  load({eventId: '', centerSeconds: 6.755, windowSeconds: 1.0});
+  assert.equal(synced(), false, 'resized interval');
+  st.channel = 'LB2';
+  load({eventId: '', centerSeconds: 6.755});
+  assert.equal(synced(), false, 'different channel');
+""")

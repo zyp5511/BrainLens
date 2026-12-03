@@ -9,6 +9,7 @@ from typing import Any
 
 from . import deid
 from .anatomy import AnatomyMatcher, load_anatomy_labels
+from .manual_review_export import manual_review_rows
 from .models import ToolkitError, atomic_write_json, utc_now
 from .storage import WorkbenchStore, sanitize_slug
 
@@ -63,6 +64,8 @@ def export_bids_events(
             continue
         selected.append(ev)
 
+    manual_rows = manual_review_rows(store, cslug, rec_model, sanitize_slug(run_name), bundle,
+                                     only_confirmed=only_confirmed, deidentify=deidentify)
     exp_dir = store.case_dir(cslug) / "exports"
     exp_dir.mkdir(parents=True, exist_ok=True)
     if only_confirmed:
@@ -111,10 +114,29 @@ def export_bids_events(
     if anatomy_doc:
         fieldnames.append("anatomy")
 
+    if manual_rows:
+        fieldnames.extend(["reader", "reader_role", "review_verdict", "channel_space", "review_reference"])
+
+    def manual_tsv(row):
+        reference = row["reference"]
+        return {
+            "trial_type": row["trial_type"], "event_id": row["event_id"], "onset": f"{row['onset']:.6f}",
+            "duration": f"{row['duration']:.6f}", "channel": redact(row["channel"]) if redact else row["channel"],
+            "channel_space": row["channel_space"], "review_reference": redact(reference) if redact else reference,
+            "reader": row["reader"], "reader_role": row["reader_role"], "review_verdict": row["review_verdict"],
+            "clinician_verdict": row["review_verdict"] if row["reader_role"] == "clinician" else "n/a",
+            "provenance_origin": rec_model.provenance.origin_kind,
+        }
+
     with tsv_path.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t")
+        writer = csv.DictWriter(fh, fieldnames=fieldnames, delimiter="\t", restval="n/a")
         writer.writeheader()
-        for ev in selected:
+        pending = iter(manual_rows)
+        review = next(pending, None)
+        for ev in sorted(selected, key=lambda e: e["start_seconds"]) if manual_rows else selected:
+            while review is not None and review["onset"] <= ev["start_seconds"]:
+                writer.writerow(manual_tsv(review))
+                review = next(pending, None)
             onset = float(ev["start_seconds"])
             dur = max(0.0, float(ev["end_seconds"]) - onset)
             scores = ev.get("scores") or {}
@@ -163,6 +185,9 @@ def export_bids_events(
                 matched = channel_anatomy.get(ev["channel_id"]) or {}
                 row["anatomy"] = _na(matched.get("display_label"))
             writer.writerow(row)
+        while review is not None:
+            writer.writerow(manual_tsv(review))
+            review = next(pending, None)
 
     sidecar = {
         "GeneratedBy": [{"Name": "BrainLens Neurophysiology Workbench", "Version": "1.0.0"}],
@@ -191,6 +216,16 @@ def export_bids_events(
         "ehfo_score": {"Description": "eHFO model probability that the event is an epileptogenic HFO"},
         "clinician_verdict": {"Description": "Human visual verification verdict (confirm, artifact, uncertain, or n/a)"},
     }
+    if manual_rows:
+        sidecar.update({
+            "reader": {"Description": "Author of the interval review, or an export-local alias when de-identified"},
+            "reader_role": {"Description": "Role of the interval reviewer"},
+            "review_verdict": {"Description": "Latest explicit opinion of this reader about this interval"},
+            "channel_space": {"Description": "Acquired channel or saved analysis derivation"},
+            "review_reference": {"Description": "Reference of the reviewed signal"},
+        })
+        sidecar["duration"]["Description"] = "Duration of the HFO candidate or reviewed interval"
+        sidecar["trial_type"]["Description"] += "; manual_interval and reviewed_morphology identify per-reader interval opinions"
     if redact:
         sidecar["AcquiredReference"] = redact(sidecar["AcquiredReference"])
         sidecar["AnalyzedReference"] = redact(sidecar["AnalyzedReference"])
@@ -216,7 +251,7 @@ def export_bids_events(
         "recording": rec_label,
         "run_name": display_run,
         "deidentified": deidentify,
-        "events_exported": len(selected),
+        "events_exported": len(selected) + len(manual_rows),
         "tsv_path": str(tsv_path),
         "json_path": str(json_path),
         "only_confirmed": only_confirmed,

@@ -7,12 +7,28 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
   const trends = el("trendPanel");
   const canvas = el("trendHeatmap");
   const viewport = el("trendViewport");
+  const modeBar = document.createElement("div");
+  modeBar.className = "long-toolbar";
+  modeBar.id = "trendGrouping";
+  const shaftButton = document.createElement("button");
+  const contactButton = document.createElement("button");
+  const shaftLabel = document.createElement("strong");
+  for (const button of [shaftButton, contactButton]) {
+    button.type = "button";
+    button.className = "btn btn-xs";
+  }
+  modeBar.append(shaftButton, contactButton, shaftLabel);
+  el("trendAxis").before(modeBar);
+  const trendHelp = el("trendPlot").querySelector("p.hint");
+  const contactHint = trendHelp.dataset.i18n;
+  const contactAria = canvas.dataset.i18nAriaLabel;
   const left = 88, rowHeight = 20;
   const colors = palette.map(rgb => `rgb(${rgb.join(",")})`);
   const num = (value) => Number(value.toPrecision(5)).toString();
   const roundTime = (value) => Number(value.toFixed(6));
   const between = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
   let key = "", timeline, trend, trendKey, timelineLoading, trendRequest = 0;
+  let fullTrend = null, groupMode = "contacts", activeShaft = null, shaftCell = null;
   let segments = [], shownEvents = 100, selection, keyboardCell, drag, lo, hi;
   let questionMarker = null;
   const askBox = el("admissionAskAgent");
@@ -54,6 +70,7 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
   function clear() {
     key = "";
     timeline = trend = trendKey = timelineLoading = selection = keyboardCell = drag = null;
+    fullTrend = activeShaft = shaftCell = null;
     questionMarker = null;
     markerTarget.hidden = true;
     markerTarget.replaceChildren();
@@ -283,7 +300,7 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
       ctx.fillStyle = "rgba(75, 186, 255, .25)"; ctx.fillRect(a, 0, b-a, height);
       ctx.strokeStyle = "#38bdf8"; ctx.strokeRect(a + .5, .5, b-a, height - 1);
     }
-    if (keyboardCell && document.activeElement === canvas) {
+    if (keyboardCell) {
       const [r,c] = keyboardCell;
       const a = x(trend.times_seconds[c]), b = Math.min(width, x(trend.times_seconds[c] + trend.epoch_seconds));
       ctx.strokeStyle = "#fff"; ctx.strokeRect(a, r * rowHeight - scroll, Math.max(2, b-a), rowHeight - 1);
@@ -297,6 +314,17 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
 
   function renderTrend() {
     if (!trend) return;
+    modeBar.hidden = !fullTrend.shaft_groups?.length;
+    shaftButton.textContent = t("Depth shafts");
+    contactButton.textContent = t("All channels");
+    shaftButton.setAttribute("aria-pressed", String(groupMode === "shafts"));
+    contactButton.setAttribute("aria-pressed", String(groupMode === "contacts"));
+    shaftLabel.textContent = activeShaft ? t("Contacts on {shaft}", { shaft: activeShaft.name }) : "";
+    const shaftHint = "Select a shaft to inspect its contacts at the same time. Use arrow keys and Enter to expand.";
+    trendHelp.dataset.i18n = groupMode === "shafts" ? shaftHint : contactHint;
+    trendHelp.textContent = t(trendHelp.dataset.i18n);
+    canvas.dataset.i18nAriaLabel = groupMode === "shafts" ? shaftHint : contactAria;
+    canvas.setAttribute("aria-label", t(canvas.dataset.i18nAriaLabel));
     status("trendStatus");
     el("trendPlot").hidden = false;
     el("trendRows").style.height = `${rowHeight * trend.channels.length}px`;
@@ -309,6 +337,39 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
     scheduleDraw();
   }
 
+  function changeGrouping(mode, group = null, cursor = null) {
+    if (!fullTrend || currentKey() !== key) return;
+    groupMode = mode;
+    activeShaft = group;
+    trend = fullTrend;
+    if (mode === "shafts") {
+      trend = {...fullTrend, channels: fullTrend.shaft_groups, matrix: fullTrend.shaft_groups.map(g => g.values)};
+    } else if (group) {
+      const members = new Set(group.member_ids);
+      const rows = fullTrend.channels.map((ch, i) => i).filter(i => members.has(fullTrend.channels[i].id));
+      trend = {...fullTrend, channels: rows.map(i => fullTrend.channels[i]), matrix: rows.map(i => fullTrend.matrix[i])};
+    }
+    drag = null;
+    keyboardCell = cursor;
+    viewport.scrollTop = 0;
+    status("trendReadout");
+    renderTrend();
+    if (cursor) {
+      viewport.scrollTop = Math.max(0, (cursor[0] + 1) * rowHeight - viewport.clientHeight);
+      readout(cursor[0], cursor[1], trend.times_seconds[cursor[1]]);
+    }
+  }
+
+  shaftButton.addEventListener("click", () => {
+    if (groupMode === "shaft-contacts" && shaftCell && keyboardCell) {
+      shaftCell = [shaftCell[0], keyboardCell[1]];
+    } else if (groupMode === "shafts" && keyboardCell) {
+      shaftCell = keyboardCell;
+    }
+    changeGrouping("shafts", null, shaftCell);
+  });
+  contactButton.addEventListener("click", () => changeGrouping("contacts"));
+
   async function loadTrend() {
     if (!key || !trends.open || !el("trendEpoch").reportValidity()) return;
     const c = context(), measure = el("trendMeasure").value, epoch_seconds = el("trendEpoch").valueAsNumber;
@@ -317,6 +378,7 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
     const request = ++trendRequest;
     trendKey = nextKey;
     trend = selection = drag = keyboardCell = null;
+    fullTrend = activeShaft = shaftCell = null;
     viewport.scrollTop = 0;
     el("trendPlot").hidden = true;
     status("trendReadout");
@@ -324,12 +386,13 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
     try {
       const doc = await getJSON("/api/trends", { case: c.case, recording: c.recording, run_name: c.run_name, measure, epoch_seconds });
       if (request !== trendRequest || key !== currentKey()) return;
+      if (doc.recording_fingerprint !== c.fingerprint) throw new Error(t("Reader changed."));
       lo = Infinity; hi = -Infinity;
       for (const row of doc.matrix) {
         for (const v of row) if (Number.isFinite(v)) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
       }
-      trend = doc;
-      renderTrend();
+      fullTrend = doc;
+      changeGrouping(doc.shaft_groups?.length ? "shafts" : "contacts");
     } catch (e) {
       if (request !== trendRequest) return;
       trendKey = "";
@@ -349,11 +412,39 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
     const channel = trend.channels[r].name, val = trend.matrix[r][c];
     const inGap = trend.gaps.some(g => time >= g.start_seconds && time < g.end_seconds);
     const value = inGap ? t("Gap") : Number.isFinite(val) ? `${num(val)} ${t(trend.units)}` : t("Unavailable");
-    status("trendReadout", t("{channel} · {time} · {value}", { channel, time: clock(time), value }));
+    let message = t("{channel} · {time} · {value}", { channel, time: clock(time), value });
+    if (groupMode === "shafts") {
+      const group = trend.channels[r];
+      const peak = !inGap && group.peak_channel_ids[c];
+      message += " · " + (peak ? t("Peak {contact} · {count}/{total} contacts available", {
+        contact: fullTrend.channels.find(ch => ch.id === peak)?.name || peak,
+        count: group.available_counts[c], total: group.member_ids.length,
+      }) : t("No contacts available"));
+    }
+    status("trendReadout", message);
+  }
+
+  function activateCell(r, c, time) {
+    if (!trend || key !== currentKey()) return;
+    keyboardCell = [r, c];
+    readout(r, c, time);
+    if (groupMode !== "contacts" && trend.gaps.some(g => time >= g.start_seconds && time < g.end_seconds)) return;
+    if (groupMode !== "shafts") {
+      if (groupMode === "contacts" || Number.isFinite(trend.matrix[r][c])) {
+        jump(trend.recording, time, trend.channels[r].name, trend.measure !== "hfo_rate");
+      }
+      return;
+    }
+    const group = trend.channels[r];
+    shaftCell = [r, c];
+    const winner = group.peak_channel_ids[c];
+    const contactRow = Math.max(0, group.member_ids.indexOf(winner));
+    changeGrouping("shaft-contacts", group, [contactRow, c]);
+    canvas.focus({preventScroll: true});
   }
 
   canvas.addEventListener("pointerdown", e => {
-    if (!trend || e.button || e.clientX < canvas.getBoundingClientRect().left + left) return;
+    if (!trend || key !== currentKey() || e.button || e.clientX < canvas.getBoundingClientRect().left + left) return;
     const p = point(e);
     drag = { start: p.time, row: p.row, x: e.clientX };
     canvas.setPointerCapture(e.pointerId);
@@ -369,10 +460,14 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
   });
   canvas.addEventListener("pointercancel", () => { drag = selection = null; scheduleDraw(); });
   canvas.addEventListener("pointerup", e => {
-    if (!trend || !drag) return;
+    if (!trend || !drag || key !== currentKey()) return;
     const p = point(e), initial = drag;
     drag = null;
-    if (Math.abs(e.clientX - initial.x) < 3) { jump(context().recording, p.time, trend.channels[initial.row].name, trend.measure !== "hfo_rate"); return; }
+    if (Math.abs(e.clientX - initial.x) < 3) {
+      const c = Math.min(trend.times_seconds.length - 1, Math.floor(p.time / trend.epoch_seconds));
+      activateCell(initial.row, c, p.time);
+      return;
+    }
     selection = { start_seconds: roundTime(Math.min(initial.start, p.time)), end_seconds: roundTime(Math.max(initial.start, p.time)) };
     el("segmentStart").value = selection.start_seconds;
     el("segmentEnd").value = selection.end_seconds;
@@ -383,7 +478,7 @@ window.createLongRecordingPanels = function ({ context, getJSON, postJSON, jump,
     if (!trend || !["ArrowUp","ArrowDown","ArrowLeft","ArrowRight","Enter"].includes(e.key)) return;
     e.preventDefault(); e.stopPropagation();
     let [r,c] = keyboardCell || [0,0];
-    if (e.key === "Enter") { jump(context().recording, trend.times_seconds[c], trend.channels[r].name, trend.measure !== "hfo_rate"); return; }
+    if (e.key === "Enter") { activateCell(r, c, trend.times_seconds[c]); return; }
     r = between(r + Number(e.key === "ArrowDown") - Number(e.key === "ArrowUp"), 0, trend.channels.length - 1);
     c = between(c + Number(e.key === "ArrowRight") - Number(e.key === "ArrowLeft"), 0, trend.times_seconds.length - 1);
     keyboardCell = [r,c];

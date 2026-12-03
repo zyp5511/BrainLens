@@ -23,6 +23,9 @@ HUP134_conference_brief.html
 # Machine-specific MCP host configs & local agent workspace rules
 .mcp.json
 .codex/
+!/.codex/
+/.codex/*
+!/.codex/config.toml
 .zcode/
 .agents/
 .claude/

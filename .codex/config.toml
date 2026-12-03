@@ -1,0 +1,4 @@
+[mcp_servers.brainlens]
+command = "sh"
+args = ["-c", 'repo=$(git rev-parse --show-toplevel) && exec sh "$repo/scripts/codex-brainlens-mcp.sh"']
+env_vars = ["BRAINLENS_WORKSPACE"]

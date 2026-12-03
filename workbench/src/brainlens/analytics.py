@@ -1328,6 +1328,13 @@ def query_case(
     epoch_seconds: float = 10,
     text: str | None = None,
     progress_cb=None,
+    *,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    target_recordings: list[str] | None = None,
+    reference_run: str | None = None,
+    min_score: float = 0.75,
+    limit: int = 20,
 ) -> dict[str, Any]:
     from .io_readers import inspect_case, resolve_case_target
 
@@ -1361,6 +1368,17 @@ def query_case(
         from .timeline import admission_timeline
 
         return admission_timeline(store, cslug, text=text)
+
+    if mode == "similar_waveforms":
+        from .io_cases import navigation_recording_slug
+        from .morphology import search_similar
+
+        if (not rec_hint and len(recs) != 1) or not channel or start_seconds is None or end_seconds is None:
+            raise ToolkitError("missing_template", "Select a recording, channel and template interval.")
+        return search_similar(store, cslug, navigation_recording_slug(store, cslug, rec_hint or recs[0]),
+                              channel=channel, start_seconds=start_seconds, end_seconds=end_seconds,
+                              target_recordings=target_recordings, run_name=reference_run,
+                              min_score=min_score, limit=limit, progress_cb=progress_cb)
 
     if mode == "trends":
         from .io_cases import navigation_recording_slug

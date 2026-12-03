@@ -25,6 +25,16 @@ from .analytics import select_control_windows
 from .anatomy import AnatomyMatcher, load_anatomy_labels
 from .channel_order import ChannelDisplayOrder
 from .clinical_display import model_score_labels
+from .deid import shared_frame_name
+from .display_montages import (
+    DISPLAY_MONTAGES,
+    build_display_montage,
+    montage_channels,
+    montage_details,
+    montage_notice,
+    montage_options,
+    normalize_polarity,
+)
 from .io_readers import (
     create_verified_snapshot_dir,
     open_mne_raw,
@@ -466,8 +476,15 @@ def compute_multichannel_batch(
     display_lff: float | str | None = None,
     display_hff: float | str | None = None,
     source_only: bool = False,
+    polarity: str | None = None,
+    montage_json: str | None = None,
+    reference_pool: str | None = None,
 ) -> dict[str, Any]:
-    """Return display traces. Explicit cutoffs override the preset and an omitted edge stays off."""
+    """Return display traces. Explicit cutoffs override the preset and an omitted edge stays off.
+
+    A display montage (``average``, ``custom_bipolar``, ``longitudinal_bipolar``) re-references the
+    full-rate acquired signal for display only; ``polarity`` flips the sign of every displayed trace.
+    """
     lff = _display_cutoff_hz(display_lff, "LFF")
     hff = _display_cutoff_hz(display_hff, "HFF")
     custom = lff is not None or hff is not None
@@ -475,6 +492,7 @@ def compute_multichannel_batch(
         raise ToolkitError("invalid_display_filter", "LFF must be below HFF.")
     if custom:
         display_filter = "custom"
+    polarity = normalize_polarity(polarity)
     rec = store.load_recording(case_slug, rec_slug)
     sfreq = rec.sfreq
     dur = float(np.clip(duration_seconds, 0.25, min(30.0, rec.duration)))
@@ -487,8 +505,32 @@ def compute_multichannel_batch(
     run_bundle = None if source_only else _load_optional_run_bundle(store, case_slug, rec_slug, run_name)
     _verify_run_recording_binding(rec, run_bundle, run_name)
     eff_ref_mode = ((run_bundle or {}).get("summary", {}).get("effective_reference") or {}).get("mode", "original")
+    exclusions = ((run_bundle or {}).get("config", {}).get("analysis_config") or {}).get("exclusions", [])
+    # Global acquired exclusions are inherited by child runs. Brief artifacts stay interval masks.
+    car_excluded = frozenset(cid for ex in exclusions
+                             if ex.get("scope", "acquired") == "acquired"
+                             and ex["start"] <= 0 and ex["end"] >= rec.duration
+                             for cid in ex["channels"])
+    display = None
+    if montage in DISPLAY_MONTAGES:
+        # Display montages combine acquired channels; never show them in place of a run's derived montage.
+        if eff_ref_mode != "original":
+            raise ToolkitError(
+                "montage_unavailable",
+                f"Run {run_name!r} analyzed a {eff_ref_mode} reference; display montages apply to the acquired signal. "
+                "Open the acquired signal (source navigation) to use them.",
+                recording=rec.slug,
+                run_name=run_name,
+            )
+        display = build_display_montage(rec, montage, montage_json=montage_json,
+                                        reference_pool=reference_pool, run_excluded=car_excluded)
     use_run_pool = run_bundle is not None and eff_ref_mode != "original" and montage == "acquired"
-    ch_pool = _load_run_channel_pool(rec, run_bundle, store) if use_run_pool else list(rec.channels)
+    if display is not None:
+        ch_pool = montage_channels(rec, display)
+    elif use_run_pool:
+        ch_pool = _load_run_channel_pool(rec, run_bundle, store)
+    else:
+        ch_pool = list(rec.channels)
     order = ChannelDisplayOrder(rec)
 
     eeg_idxs = [i for i, c in enumerate(ch_pool) if c.unit == "V" and not c.is_auxiliary]
@@ -512,7 +554,7 @@ def compute_multichannel_batch(
         total_pages = 1
     elif focus_channel and page == 0 and shaft == "NEIGHBORHOOD":
         f_ch = _resolve_from_pool(ch_pool, rec, focus_channel)
-        f_idx = next(i for i, c in enumerate(ch_pool) if c.id == f_ch.id)
+        f_idx = next((i for i, c in enumerate(ch_pool) if c.id == f_ch.id), None)
         pos = eeg_idxs.index(f_idx) if f_idx in eeg_idxs else 0
         lo = max(0, min(pos - page_size // 2, len(eeg_idxs) - page_size))
         selected = eeg_idxs[lo : lo + page_size]
@@ -539,6 +581,9 @@ def compute_multichannel_batch(
     blocks = [_read_channel_list_uv(rec, target_objs + nb_objs, sl.read_start, sl.read_stop) for sl in slices]
     if not blocks:
         verify_source_recording_integrity(rec)
+    # Polarity is a pure sign change on the full-rate signal, so extrema, filters and gaps stay exact.
+    if polarity == "negative_up":
+        blocks = [block * -1.0 for block in blocks]
 
     nyq = 0.5 * sfreq
     run_lp = _extract_run_lowpass(run_bundle)
@@ -612,6 +657,11 @@ def compute_multichannel_batch(
     anatomy = AnatomyMatcher(load_anatomy_labels(store, case_slug))
     if run_bundle is not None:
         selected_channels = {ch_pool[i].id: ch_pool[i] for i in selected}
+        # Run events stay on their acquired channel; a bipolar pair has no single host and shows none.
+        event_channels = (
+            {raw_by_id[display.rows[i].source_id].id: raw_by_id[display.rows[i].source_id] for i in selected if display.rows[i].pair is None}
+            if display is not None else selected_channels
+        )
         qc_inv = run_bundle["qc"].get("invalid_intervals") or {}
         for idx in selected:
             ch = ch_pool[idx]
@@ -634,12 +684,12 @@ def compute_multichannel_batch(
                 if clipped:
                     invalid_by_cid[ch.id] = clipped
         for ev in run_bundle["events"]:
-            if ev["channel_id"] in selected_channels and ev["end_seconds"] >= t0 and ev["start_seconds"] <= t1:
+            if ev["channel_id"] in event_channels and ev["end_seconds"] >= t0 and ev["start_seconds"] <= t1:
                 events_in_win.append({
                     "id": ev["id"],
                     "channel_id": ev["channel_id"],
                     "channel_name": ev["channel_name"],
-                    "anatomy": anatomy.match(ev["channel_name"], selected_channels[ev["channel_id"]].contacts),
+                    "anatomy": anatomy.match(ev["channel_name"], event_channels[ev["channel_id"]].contacts),
                     "start_seconds": ev["start_seconds"],
                     "end_seconds": ev["end_seconds"],
                     "duration_ms": round((ev["end_seconds"] - ev["start_seconds"]) * 1000.0, 2),
@@ -661,11 +711,29 @@ def compute_multichannel_batch(
         for pid in ch.parents:
             if pid in raw_by_id:
                 contrib_objs.append(raw_by_id[pid])
+        nb_ch: ChannelSpec | None = None
         if eff_montage == "adjacent_bipolar" and idx in neighbors:
             nb_ch = nb_objs[neighbors[idx] - len(target_objs)]
             contrib_objs.append(nb_ch)
             lbl = f"{ch.name}-{nb_ch.name}"
             trace_anatomy = anatomy.match_pair(ch, nb_ch)
+        if ch.parents and use_run_pool:
+            if eff_ref_mode == "bipolar":
+                raw_contacts = [raw_by_id[pid] for pid in ch.parents if pid in raw_by_id]
+            else:
+                primary_raw = next(
+                    (raw_by_id[pid] for pid in ch.parents if pid in raw_by_id and raw_by_id[pid].name == ch.name),
+                    None,
+                )
+                raw_contacts = (
+                    [primary_raw]
+                    if primary_raw is not None
+                    else [raw_by_id[pid] for pid in ch.parents[:1] if pid in raw_by_id]
+                )
+        elif nb_ch is not None:
+            raw_contacts = [ch, nb_ch]
+        else:
+            raw_contacts = [ch]
         try:
             tr_eff_filter, tr_avail, tr_band_hz, tr_eff_nyq, tr_acq_lp, notch_hz, tr_sos = _trace_filter_plan(contrib_objs)
             dt, dv = [], []
@@ -694,10 +762,14 @@ def compute_multichannel_batch(
         min_eff_nyq = min(min_eff_nyq, tr_eff_nyq)
         if tr_acq_lp is not None:
             min_acq_lp = tr_acq_lp if min_acq_lp is None else min(min_acq_lp, tr_acq_lp)
-        traces.append({
+        row = display.rows[idx] if display is not None else None
+        trace = {
             "channel_id": ch.id,
+            "channel_space": "display" if row is not None else ("run_derived" if ch.parents and use_run_pool else "acquired"),
             "channel_name": ch.name,
             "display_label": lbl,
+            "raw_channel_ids": [rc.id for rc in raw_contacts],
+            "raw_channel_names": [rc.name for rc in raw_contacts],
             "anatomy": trace_anatomy,
             "shaft": ch.shaft,
             "display_shaft": order.depth_shaft(ch.id, ch.name, ch.parents),
@@ -710,7 +782,15 @@ def compute_multichannel_batch(
             "display_filter_band_hz": tr_band_hz,
             "effective_nyquist_hz": round(tr_eff_nyq, 2),
             "effective_notch_hz": notch_hz,
-        })
+        }
+        if row is not None:
+            # Display rows are neither acquired nor run channels. An average row keeps its acquired id so
+            # run events stay on the channel; a bipolar pair names the acquired lead the Triad panel opens.
+            if row.pair is None:
+                trace["channel_id"] = row.source_id
+            trace["source_channel"] = raw_by_id[row.source_id].name
+            trace["pair"] = [raw_by_id[p].name for p in row.pair] if row.pair else None
+        traces.append(trace)
 
     avail_traces = [t for t in traces if t["display_filter_available"]]
     unavail_traces = [t for t in traces if not t["display_filter_available"]]
@@ -736,6 +816,8 @@ def compute_multichannel_batch(
         display_filter_band_hz = None
 
     notices: list[str] = []
+    if display is not None:
+        notices.append(montage_notice(rec, display))
     if already_bipolar_guard:
         notices.append("Recording is already bipolar; adjacent within-shaft subtraction skipped to avoid double re-referencing.")
     elif montage == "adjacent_bipolar" and not neighbors:
@@ -794,6 +876,8 @@ def compute_multichannel_batch(
             )
     if not slices:
         notices.append("Recording gap: no samples in this window.")
+    if polarity == "negative_up":
+        notices.append("Polarity: negative up (display-only; values are sign-flipped).")
     notice = " · ".join(notices) if notices else None
 
     rmeta = (run_bundle or {}).get("meta") or {}
@@ -818,6 +902,10 @@ def compute_multichannel_batch(
         "montage": eff_montage,
         "requested_montage": montage,
         "effective_reference_mode": eff_ref_mode,
+        "polarity": polarity,
+        "montage_options": montage_options(rec, car_excluded),
+        "montage_details": montage_details(display, rec) if display is not None else None,
+        "requested_montage_digest": display.digest if display is not None else None,
         "display_filter": eff_display_filter,
         "requested_display_filter": display_filter,
         "requested_display_lff": lff,
@@ -1242,6 +1330,9 @@ def render_spatial_figure(
         bundle = store.load_run(cslug, rslug, run_name)
     s = bundle["summary"]
     sp = s.get("spatial") or {}
+    frame = sp.get("coordinate_system")
+    if display_names is not None:
+        frame = shared_frame_name(frame, "recorded contact frame")
     if not sp.get("available") or not sp.get("contacts"):
         raise ToolkitError("spatial_unavailable", f"No 3D electrode coordinates available for {cslug}/{rslug}.")
 
@@ -1358,7 +1449,7 @@ def render_spatial_figure(
     )
     fig.text(
         0.5, 0.905,
-        f"Coord: {label(str(sp.get('coordinate_system')))} ({label(str(sp.get('units')))}){tpl_tag} · Circle size/color = Focal HFO Rate (/min){ov_tag}",
+        f"Coord: {label(str(frame))} ({label(str(sp.get('units')))}){tpl_tag} · Circle size/color = Focal HFO Rate (/min){ov_tag}",
         ha="center", fontsize=7.8, color="#475569",
     )
     fig.tight_layout(rect=[0.01, 0.01, 0.99, 0.88])
@@ -1373,7 +1464,7 @@ def render_spatial_figure(
         "recording": rslug,
         "run_name": run_name,
         "view_mode": "spatial_projection",
-        "coordinate_system": sp.get("coordinate_system"),
+        "coordinate_system": frame,
         "template": bool(sp.get("template")),
         "mapped_contacts": len(contacts),
         "has_external_overlay": overlay is not None,
@@ -1396,6 +1487,7 @@ def render_evidence_card(
     return_base64: bool = False,
     highlight_interval: list[float] | tuple[float, float] | None = None,
     *,
+    source_only: bool = False,
     display_text: Callable[[str], str] | None = None,
     display_names: tuple[str, str] | None = None,
     evidence_snapshot: dict[str, Any] | None = None,
@@ -1436,6 +1528,7 @@ def render_evidence_card(
         event_id=event_id,
         center_seconds=center_seconds,
         window_seconds=window_seconds,
+        source_only=source_only,
     )
 
     times = np.asarray(triad["times"], dtype=float)

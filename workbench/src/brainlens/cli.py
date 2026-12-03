@@ -221,12 +221,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_exp = sub.add_parser("export", help="Export a print-ready Presurgical Case Discussion Sheet HTML")
     p_slides = sub.add_parser("export-slides", help="Export the MDT presentation as PowerPoint slides")
-    for parser in (p_exp, p_slides):
+    p_package = sub.add_parser("export-package", help="Export the shared offline MDT package (HTML and editable PPTX)")
+    for parser in (p_exp, p_slides, p_package):
         parser.add_argument("case", help="Registered case slug")
         parser.add_argument("--primary-run", default="baseline")
         parser.add_argument("--comparison-run", default=None)
         parser.add_argument("--question", default=None)
-    p_slides.add_argument("--max-cards", type=int, default=6, help="Maximum number of Clinical Triad cards")
+    for parser in (p_slides, p_package):
+        parser.add_argument("--max-cards", type=int, default=6, help="Maximum number of Clinical Triad cards")
+    privacy = p_package.add_mutually_exclusive_group()
+    privacy.add_argument("--deidentify", dest="deidentify", action="store_true", help="Use sharing labels (default)")
+    privacy.add_argument("--identified-local", dest="deidentify", action="store_false", help="Include identifiers for local discussion")
+    p_package.set_defaults(deidentify=True)
+    p_package.add_argument("--pseudonym", help="Case label for a de-identified export (e.g. P001)")
+    p_package.add_argument("--workbench-port", type=int, default=8765, help="Local Reader port for opening original waveforms")
 
     p_bids = sub.add_parser("export-bids", help="Export BIDS *_events.tsv + *_events.json")
     p_bids.add_argument("case", help="Registered case slug")
@@ -457,7 +465,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 0
 
-        if args.command in {"export", "export-slides"}:
+        if args.command in {"export", "export-slides", "export-package"}:
             exporter = export_case_sheet
             options = {}
             if args.command == "export-slides":
@@ -465,6 +473,11 @@ def main(argv: list[str] | None = None) -> int:
 
                 exporter = export_mdt_slides
                 options["max_cards"] = args.max_cards
+            elif args.command == "export-package":
+                from .mdt_package import export_mdt_package
+
+                exporter = export_mdt_package
+                options.update(max_cards=args.max_cards, workbench_port=args.workbench_port)
             _print_json(
                 exporter(
                     case_slug=args.case,

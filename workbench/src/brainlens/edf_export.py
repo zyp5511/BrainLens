@@ -17,6 +17,7 @@ from . import __version__
 from .deid import recording_redactor, share_labels, trusted_participant_label
 from .io_integrity import verified_source_snapshot, verify_source_recording_integrity
 from .io_signals import _check_edf_bdf_continuity
+from .manual_review_export import manual_review_rows
 from .models import RecordingSpec, ToolkitError, atomic_write_json, canonical_digest
 from .storage import WorkbenchStore, classify_judgment_role, sanitize_slug
 
@@ -279,6 +280,19 @@ def export_edf_annotations(
     annotations = _run_annotations(
         bundle, run_display, channel_name=display_channel, recording_label=rec_display if deidentify else None, **filters,
     )
+    reviews = manual_review_rows(store, case, rec, run_name, bundle,
+                                 only_confirmed=only_confirmed, deidentify=deidentify)
+    readers = {}
+    if reviews:
+        for row in reviews:
+            reader_id = row["reader_id"]
+            readers[reader_id] = {"role": row["reader_role"], "reader": row["reader"]}
+            source = "morphology" if row["trial_type"] == "reviewed_morphology" else "manual"
+            prefix = f"BL {source} {reader_id} {row['reader_role']} {row['review_verdict']} "
+            channel = re.sub(r"[^ -~]", "?", display_channel(row["channel"]))
+            label = prefix + _abbreviate(channel, 80 - len(prefix))
+            annotations.append(edfio.EdfAnnotation(row["onset"], round(row["duration"], 12), label))
+        annotations[1:] = sorted(annotations[1:])
     sidecar = {
         "case": case_display,
         "recording": rec_display,
@@ -293,6 +307,8 @@ def export_edf_annotations(
         "scope": "For research and review support only (not a medical device / not a standalone surgical resection boundary).",
         "time_basis": "Seconds from the start of the recording data.",
     }
+    if readers:
+        sidecar["interval_reviewers"] = readers
     participant_label = trusted_participant_label(rec) if deidentify else rec.provenance.participant_id
     if segments := bundle["summary"].get("selection", {}).get("segments"):
         sidecar["analysis_segments"] = [

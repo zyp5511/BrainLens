@@ -13,7 +13,7 @@ import numpy as np
 from filelock import FileLock
 
 from .ictal import EI_DEFAULTS, EI_VERSION, compute_ei, resolve_onset
-from .io_integrity import verified_window_source, verify_raw_filenames
+from .io_integrity import verified_window_source, verify_raw_filenames, verify_source_recording_integrity
 from .io_signals import open_mne_raw, read_scaled_volts
 from .analysis_windows import prepared_windows
 from .channel_order import ChannelDisplayOrder
@@ -92,6 +92,7 @@ def get_latest_ei(store: WorkbenchStore, case_id: str, recording: str | None = N
         if re.fullmatch(r"[0-9a-f]{64}", key):
             path = directory / f"{key}.json"
             if path.is_file():
+                verify_source_recording_integrity(rec)
                 return read_json(path)
     return None
 
@@ -143,10 +144,14 @@ def get_epileptogenicity(
     directory = _cache_dir(store, case_id, rec)
     path = directory / f"{key}.json"
     if cached_only:
-        return read_json(path) if path.is_file() else None
+        if path.is_file():
+            verify_source_recording_integrity(rec)
+            return read_json(path)
+        return None
     directory.mkdir(parents=True, exist_ok=True)
     with FileLock(str(path.with_suffix(".lock"))):
         if path.is_file():
+            verify_source_recording_integrity(rec)
             result = read_json(path)
         else:
             with verified_window_source(rec) as (source, snapshot, _, signature):

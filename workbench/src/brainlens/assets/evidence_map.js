@@ -1,6 +1,6 @@
 "use strict";
 
-window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
+window.createEvidencePanel = function ({ getJSON, esc, context, openContact, recordingSpec, openIctalContact }) {
   const { t } = window.brainlensI18n;
   const el = (id) => document.getElementById(id);
   const panel = el("evidencePanel");
@@ -12,6 +12,14 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
   let contextKey = "";
   let request = 0;
   let hasRun = false;
+  let playback = null;
+  const markerLabel = document.createElement("label");
+  const markerTitle = document.createElement("span");
+  const markerSelect = document.createElement("select");
+  markerSelect.id = "ictalSeizure";
+  markerLabel.append(markerTitle, " ", markerSelect);
+  onset.closest("label").before(markerLabel);
+  markerLabel.hidden = true;
 
   // Keep the source response so switching language never reruns EI or changes the recording.
   let rendered = null;
@@ -22,6 +30,8 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
   }
 
   function clear() {
+    playback?.destroy();
+    playback = null;
     rendered = null;
     delete status.dataset.i18n;
     ++request;
@@ -29,7 +39,20 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
     result.replaceChildren();
     status.textContent = "";
     onset.value = "";
+    markerSelect.replaceChildren();
+    markerLabel.hidden = true;
     panel.hidden = true;
+  }
+
+  function showMarkers() {
+    const previous = markerSelect.value;
+    const markers = recordingSpec?.()?.seizure_onsets || [];
+    markerLabel.hidden = markers.length === 0;
+    const zh = window.brainlensI18n.language === "zh-CN";
+    markerTitle.textContent = zh ? "发作标记" : "Seizure marker";
+    markerSelect.replaceChildren(new Option(zh ? "自动或手工输入起点" : "Automatic or entered onset", ""));
+    markers.forEach((m, i) => markerSelect.add(new Option(`${format(m.start)} s · ${m.label}`, String(i))));
+    if (previous && markers[Number(previous)]) markerSelect.value = previous;
   }
 
   function sync(availableRun) {
@@ -42,6 +65,7 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
     if (key !== contextKey) {
       clear();
       contextKey = key;
+      showMarkers();
       if (!availableRun) setStatusKey("A saved HFO run is required for the evidence map.");
       eiButton.disabled = false;
     }
@@ -127,21 +151,35 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
   }
 
   function showEI(doc) {
-    const channels = [...doc.channels].sort((a, b) => (b.ei ?? -1) - (a.ei ?? -1));
+    const restore = playback?.snapshot();
+    playback?.destroy();
+    playback = null;
+    const timeOrder = row => row.ei != null && Number.isFinite(row.detection_seconds) ? row.detection_seconds : Infinity;
+    const channels = [...doc.channels].sort((a, b) => timeOrder(a) - timeOrder(b));
     const times = doc.times_seconds;
     const rows = channels.map((row, i) => {
       const score = row.ei == null ? "—" : `<meter value="${Number(row.ei)}" min="0" max="1"></meter> ${format(row.ei)}`;
-      return `<tr><th scope="row">${esc(row.channel)}</th><td>${score}</td><td>${format(row.detection_seconds)}</td>
+      return `<tr><th scope="row"><button class="evidence-contact" type="button" data-ictal-contact="${esc(row.channel)}">${esc(row.channel)}</button></th><td>${score}</td><td>${format(row.detection_seconds)}</td>
         <td><canvas data-er-row="${i}" width="220" height="28" aria-label="${esc(t("Energy ratio over time for {channel}", { channel: row.channel }))}"></canvas></td>
         <td>${format(row.gamma_upper_hz)}</td><td>${esc(row.reason || t(row.state))}</td></tr>`;
     }).join("");
-    status.textContent = t("Ictal EI · {recording} · onset {time} s ({source})", { recording: doc.recording_id, time: format(doc.onset_seconds), source: doc.onset_source === "explicit" ? t("entered") : t("global marker") });
-    result.innerHTML = `<div class="evidence-scroll"><table class="clin-table"><thead><tr><th scope="col">${t("Contact")}</th>
+    const marker = markerSelect.value !== "" && recordingSpec?.()?.seizure_onsets?.[Number(markerSelect.value)];
+    const onsetSource = marker && marker.start === doc.onset_seconds ? `${marker.label} · ${marker.source}`
+      : doc.onset_source === "explicit" ? t("entered") : t("global marker");
+    status.textContent = t("Ictal EI · {recording} · onset {time} s ({source})", { recording: doc.recording_id, time: format(doc.onset_seconds), source: onsetSource });
+    result.innerHTML = `<div id="ictalPlayback"></div><div class="evidence-scroll"><table class="clin-table"><thead><tr><th scope="col">${t("Contact")}</th>
       <th scope="col">${t("Normalized EI")}</th><th scope="col">${t("Detection (s)")}</th>
       <th scope="col">${t("Energy ratio")}<small>${format(times[0])}–${format(times[times.length - 1])} s · ${t("per-contact scale · orange line marks detection")}</small></th>
       <th scope="col">${t("Gamma upper limit (Hz)")}</th><th scope="col">${t("Assessment")}</th></tr></thead><tbody>${rows}</tbody></table></div>
       ${sourceLine(t("Ictal EI source"), doc)}<p class="hint">${esc(t(doc.scope))}</p>`;
     result.querySelectorAll("[data-er-row]").forEach((canvas) => plotER(canvas, times, channels[Number(canvas.dataset.erRow)]));
+    const spec = recordingSpec?.();
+    if (spec && spec.slug === doc.recording_id && spec.fingerprint === doc.recording_fingerprint && openIctalContact) {
+      playback = window.createIctalPlayback(el("ictalPlayback"), {
+        data: doc, spec, getJSON, openContact: openIctalContact, restore,
+        current: () => rendered?.data === doc && contextKey === JSON.stringify(context()),
+      });
+    }
   }
 
   async function load(ictal) {
@@ -153,6 +191,8 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
     const query = { case: params.case, recording: params.recording };
     if (ictal) query.onset_seconds = onset.value;
     else query.run_name = params.run_name;
+    playback?.destroy();
+    playback = null;
     result.replaceChildren();
     rendered = null;
     setStatusKey(ictal ? "Loading ictal EI…" : "Loading evidence map…");
@@ -189,17 +229,38 @@ window.createEvidencePanel = function ({ getJSON, esc, context, openContact }) {
   }
 
   document.addEventListener("brainlens-languagechange", () => {
+    if (contextKey && contextKey === JSON.stringify(context())) showMarkers();
     if (rendered && contextKey === JSON.stringify(context())) {
       (rendered.ictal ? showEI : showMap)(rendered.data);
     }
   });
+  function invalidateOnset() {
+    if (rendered?.ictal || eiButton.disabled) {
+      ++request;
+      playback?.destroy();
+      playback = rendered = null;
+      result.replaceChildren();
+      status.replaceChildren();
+      delete status.dataset.i18n;
+      eiButton.disabled = false;
+      mapButton.disabled = !hasRun;
+    }
+  }
+  markerSelect.addEventListener("change", () => {
+    invalidateOnset();
+    const selected = markerSelect.value !== "" && recordingSpec?.()?.seizure_onsets?.[Number(markerSelect.value)];
+    onset.value = selected ? String(selected.start) : "";
+  });
+  onset.addEventListener("input", () => { markerSelect.value = ""; invalidateOnset(); });
   mapButton.addEventListener("click", () => load(false));
   eiButton.addEventListener("click", () => load(true));
   result.addEventListener("click", (e) => {
+    const ictal = e.target.closest("[data-ictal-contact]");
+    if (ictal) playback?.selectContact(ictal.dataset.ictalContact, true);
     const button = e.target.closest("[data-evidence-contact]");
     if (button && contextKey === JSON.stringify(context())) {
       openContact(button.dataset.evidenceContact, Number.parseFloat(button.dataset.time));
     }
   });
-  return { clear, sync };
+  return { clear, sync, snapshot: () => playback?.snapshot() || null };
 };

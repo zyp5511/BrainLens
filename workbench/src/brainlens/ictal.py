@@ -36,27 +36,34 @@ EI_DEFAULTS = {
 }
 
 
-def resolve_onset(onset_seconds: float | None, markers: Sequence[MarkerSpec]) -> float:
-    """Use explicit seconds or the earliest global seizure/start marker."""
-    if onset_seconds is not None:
-        if not np.isfinite(onset_seconds) or onset_seconds < 0:
-            raise ToolkitError("invalid_seizure_onset", "Seizure onset must be finite and nonnegative.")
-        return float(onset_seconds)
-    starts = []
+def seizure_onset_markers(markers: Sequence[MarkerSpec]) -> list[MarkerSpec]:
+    """Return the global onset annotations eligible for EI, in recording time."""
+    starts: list[MarkerSpec] = []
     for marker in markers:
         if marker.channels:
             continue
         # Recognize labels such as "SZ1", "Seizure onset", "ictal_onset" and
         # "Onset". End markers, artifact markers and seizure-free annotations
         # must never establish an onset.
-        label = re.sub(r"[_\W]+", " ", marker.label.casefold()).strip()
+        label = re.sub(r"^(?:stimulus|comment)/\s*", "", marker.label.casefold())
+        label = re.sub(r"[_\W]+", " ", label).strip()
         if re.search(r"\b(end\w*|stop\w*|off\w*|terminat\w*|free|no|non|bad|pre|post)\b", label):
             continue
         if re.search(r"\b(seizure|sz)\d*\b", label) or re.fullmatch(r"(?:(?:ictal|clinical|electrographic) )?onset(?: \d+)?", label):
-            starts.append(marker.start)
+            starts.append(marker)
+    return sorted(starts, key=lambda m: m.start)
+
+
+def resolve_onset(onset_seconds: float | None, markers: Sequence[MarkerSpec]) -> float:
+    """Use explicit seconds or the earliest global seizure/start marker."""
+    if onset_seconds is not None:
+        if not np.isfinite(onset_seconds) or onset_seconds < 0:
+            raise ToolkitError("invalid_seizure_onset", "Seizure onset must be finite and nonnegative.")
+        return float(onset_seconds)
+    starts = seizure_onset_markers(markers)
     if not starts:
         raise ToolkitError("seizure_onset_unavailable", "Provide onset_seconds or a global seizure onset marker.")
-    return float(min(starts))
+    return float(starts[0].start)
 
 
 def _er_trace(

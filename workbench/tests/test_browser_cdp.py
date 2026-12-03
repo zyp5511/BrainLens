@@ -2773,7 +2773,7 @@ def reader_cdp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         })
         # Inspect the rendered pulse and waveform width in CSS pixels at DPR 2.
         cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": """
-            window.readerFrame = {labels: [], plotWidth: 0, pulse: null};
+            window.readerFrame = {labels: [], labelPoints: new Map(), plotWidth: 0, pulse: null};
             const proto = CanvasRenderingContext2D.prototype;
             const traces = new WeakMap();
             let path = [];
@@ -2792,8 +2792,15 @@ def reader_cdp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                         }
                     }
                     if (this.canvas.id === 'mcCanvas') {
-                        if (method === 'clearRect') { readerFrame.labels = []; readerFrame.pulse = null; }
-                        if (method === 'fillText') readerFrame.labels.push(args[0]);
+                        if (method === 'clearRect') {
+                            readerFrame.labels = [];
+                            readerFrame.labelPoints.clear();
+                            readerFrame.pulse = null;
+                        }
+                        if (method === 'fillText') {
+                            readerFrame.labels.push(args[0]);
+                            readerFrame.labelPoints.set(args[0], args.slice(1, 3));
+                        }
                         if (method === 'drawImage') {
                             readerFrame.plotWidth = args.at(-2);
                             readerFrame.traceDy = traces.get(args[0])?.dy;

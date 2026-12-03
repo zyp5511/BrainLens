@@ -53,7 +53,9 @@ from .io_sidecars import (
     _norm_subject_token,
     _recording_sidecar_dir_sig,
     _source_file_matches_recording,
+    bids_events_path,
     discover_available_inputs,
+    read_bids_events,
 )
 from .io_signals import (
     _ALLOWED_KINDS,
@@ -231,6 +233,13 @@ def _stage_inspection_snapshot(
     elif is_vendor_recording_suffix(rec_entry):
         for comp_orig, comp_stage in discover_vendor_companions(rec_entry, snap_main):
             _stage_companion(comp_orig, record_in_signal_hashes=True, stage_name=comp_stage)
+
+    events = bids_events_path(rec_entry)
+    if events is not None and events.is_file():
+        _stage_companion(events, record_in_signal_hashes=True)
+        description = events.with_suffix(".json")
+        if description.is_file():
+            _stage_companion(description, record_in_signal_hashes=True)
 
     snapped_sidecars: dict[str, tuple[Path, str, int, tuple[int, int, int, int, int]]] = {}
     if orig_parent_res.is_dir():
@@ -464,6 +473,23 @@ def _build_channels_and_markers(
             )
     for m_item in sidecar.get("markers", []):
         markers.append(MarkerSpec.model_validate(m_item))
+    events = bids_events_path(rec_path)
+    if events is not None and events.is_file():
+        channel_ids = {ch.name: ch.id for ch in channels}
+
+        def marker_key(marker: MarkerSpec) -> tuple:
+            # Native and BIDS annotations for the same acquired sample often differ by float round-off.
+            return (round(marker.start * sfreq), round(marker.end * sfreq), marker.label.strip().casefold(),
+                    tuple(sorted(channel_ids.get(name, name) for name in marker.channels)))
+
+        existing = {marker_key(marker) for marker in markers}
+        additional, issues = read_bids_events(events, duration, channel_ids)
+        warnings.extend(issues)
+        for marker in additional:
+            key = marker_key(marker)
+            if key not in existing:
+                markers.append(marker)
+                existing.add(key)
     for bad_name in sorted(set(raw.info.get("bads", [])) | set(paired["bids_bad_channels"])):
         if bad_name in raw.ch_names:
             markers.append(MarkerSpec(start=0.0, end=duration, label="BAD_channel", source="channel_status", channels=[bad_name]))
@@ -748,7 +774,7 @@ def inspect_single_recording(
                 is_fif=is_fif,
             )
             channels, markers, warnings = _build_channels_and_markers(
-                raw, header, rec_path, modality, sidecar, paired, mne_ch_types, is_fif
+                raw, header, snap_main, modality, sidecar, paired, mne_ch_types, is_fif
             )
             eff_subject_tok = direct_tok or _norm_subject_token(_extract_prov_participant_id(eff_folder_prov))
             orig_bipolar_file, bp_sha256, spatial, chosen_spatial_overlay_path = _resolve_bipolar_and_spatial(

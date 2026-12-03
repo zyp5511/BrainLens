@@ -19,6 +19,14 @@ if TYPE_CHECKING:
 HEADER_SUBJECT_WITHHELD = "header subject ID withheld"
 SHEET_DEIDENTIFICATION_META = '<meta name="brainlens-deidentification" content="share-v1" />'
 
+
+def shared_frame_name(name: str | None, fallback: str) -> str:
+    """Custom frame names can contain a patient or study identifier."""
+    known = r"(?:T1w?|CT|MRI|RAS|LPS|scanner(?: RAS)?|surface RAS|head|ACPC|fsaverage[3-7]?|fsLR|MNI(?:152(?:NLin(?:6|2009[abc])(?:Asym|Sym)?)?)?|ICBM152)"
+    name = (name or "").strip()
+    return name if re.fullmatch(known, name, re.IGNORECASE) else fallback
+
+
 _GENERIC_SUBJECT_IDS = frozenset({
     "", "x", "unknown", "none", "n/a", "na", "anon", "anonymous", "subject", "patient", "0", "sub-0", "sub-x",
     "unspecified", "unspecified unspecified", "no_name", "no name", "noname",

@@ -4,6 +4,17 @@ All notable changes to BrainLens are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- The waveform reader supports editable event annotations with TSV import and export, configurable display montages and polarity, staged bad channels and intervals, and Welch spectra for selected segments.
+- Researchers can extract events from an analog trigger channel, navigate them by label, and average event-aligned waveforms with baseline correction, trial counts and standard errors.
+- Shaft trends link to individual contacts. A selected waveform can be used to find similar segments within a recording or across compatible recordings from the same case. Each review retains its template and source interval.
+- Ictal playback links the recruitment timeline, electrode projections and raw signal. The imaging viewer shows externally registered MRI and CT volumes at known contacts. Local video can follow the EEG cursor using a supplied clock mapping.
+- An offline MDT package includes the case sheet, editable slides and links back to evidence in the originating workspace. Exports preserve manual reviews, recruitment times and imaging provenance when available.
+- The Reader shows agent availability, lets users copy a queued question into their connected client, and ties the reply to the originating workspace. The repository includes a Codex MCP configuration and launcher.
+
 ## [1.0.0] - 2026-11-24
 
 First official release. BrainLens is an evidence-grounded SEEG/iEEG/EEG neurophysiology workbench and AI co-review engine for Python 3.11–3.13, released under the MIT license.

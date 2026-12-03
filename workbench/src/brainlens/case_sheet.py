@@ -8,11 +8,13 @@ from functools import cached_property
 import hashlib
 import html
 import json
+import math
 import os
 import secrets
 from itertools import chain
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from .analytics import annotate_summary_anatomy, compare_recordings, compare_runs, compute_overlay_concordance
 from . import deid
@@ -21,6 +23,8 @@ from .clinical_display import model_score_labels
 from .models import RecordingSpec, ToolkitError, canonical_digest, record_verified_sheet, utc_now
 from .storage import WorkbenchStore, bundle_signature_entry, classify_judgment_role, run_analysis_signature, sanitize_slug
 from .triad_views import render_evidence_card, render_spatial_figure
+from .mdt_clinical_evidence import ClinicalSnapshot, capture_clinical_evidence, clinical_evidence_signatures
+from .mdt_morphology import match_description, reviewed_match, reviewed_match_digest
 
 SHEET_DISPLAY_META = '<meta name="brainlens-sheet-layout" content="2" />'
 
@@ -150,6 +154,55 @@ def _evidence_map_section(evidence: dict[str, Any]) -> str:
     )
 
 
+def _reviewed_intervals(store: WorkbenchStore, judgments: list[dict[str, Any]], binding_ctx: dict[str, Any],
+                        primary_run: str, case: str) -> list[dict[str, Any]]:
+    """Keep each reader's latest opinion on an explicitly reviewed, source-bound interval."""
+    groups = {}
+    for i, row in enumerate(judgments):
+        if (row.get("case", case) != case or row.get("kind") != "manual_event"
+                or row.get("verdict") not in {"confirm", "artifact", "uncertain"}):
+            continue
+        recording = row.get("recording")
+        if (not recording or not row.get("channel") or not row.get("recording_fingerprint")
+                or row["recording_fingerprint"] != binding_ctx["rec_fps"].get(recording)
+                or i < binding_ctx["rec_wal_floors"].get(recording, 0)):
+            continue
+        bounds = row.get("interval_seconds")
+        if not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
+            continue
+        a, b = bounds
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in bounds) or not 0 <= a < b:
+            continue
+        space = row.get("channel_space") or "acquired"
+        signature = row.get("analysis_signature")
+        run = row.get("run_name")
+        if space == "run_derived" and (
+            not signature or signature != binding_ctx["run_asigs"].get((recording, run))
+            or not store.judgment_matches_active_state(row, i, binding_ctx, default_run=primary_run)
+        ):
+            continue
+        if space not in {"acquired", "run_derived"}:
+            continue
+        reference = row.get("reference") or "unspecified"
+        candidate = row.get("morphology_candidate_id")
+        key = (recording, run, row["channel"], space, reference, a, b, candidate)
+        group = groups.setdefault(key, {
+            "recording": recording, "recording_fingerprint": row["recording_fingerprint"],
+            "run_name": run, "analysis_signature": signature, "analysis_generation_id": row.get("analysis_generation_id"),
+            "channel": row["channel"],
+            "channel_space": space, "reference": reference, "interval_seconds": [a, b],
+            "source_label": "Reviewed morphology match" if candidate else "Manually marked interval",
+            "morphology_candidate_id": candidate, "opinions": {},
+        })
+        role, author = classify_judgment_role(row.get("role")), str(row.get("author") or "reviewer")
+        opinion = group["opinions"].setdefault((role, author), {"role": role, "author": author, "matches": []})
+        opinion["verdict"] = row["verdict"]
+        match = reviewed_match(case, row, i, binding_ctx)
+        if match is not None:
+            opinion["matches"].append(match)
+    return [{**group, "opinions": list(group["opinions"].values())} for group in groups.values()]
+
+
 @dataclass
 class CaseEvidence:
     """Inputs captured for a single MDT export. Signatures precede display annotations."""
@@ -172,6 +225,8 @@ class CaseEvidence:
     overlay_doc: dict[str, Any] | None
     anatomy_labels: dict[str, Any] | None
     judgments: list[dict[str, Any]]
+    reviewed_intervals: list[dict[str, Any]]
+    clinical_snapshots: dict[str, ClinicalSnapshot]
     binding_ctx: dict[str, Any]
     open_questions: list[str]
     evidence_maps: dict[str, dict[str, Any]]
@@ -330,10 +385,13 @@ def gather_case_evidence(
                     _load_run_channel_pool(rm_cmp, b_cmp, store)
                 cmp_bundles[r] = b_cmp
 
+    reviewed_intervals = _reviewed_intervals(store, judgments, binding_ctx, p_slug, cslug)
+    templates = [match for row in reviewed_intervals for op in row["opinions"]
+                 for match in op["matches"] if match["available"] and match["run_name"]]
     ref_run_names = sorted(
         {
             sanitize_slug(str(c["run_name"]))
-            for c in active_clips
+            for c in [*active_clips, *templates, *(row for row in reviewed_intervals if row["channel_space"] == "run_derived")]
             if c.get("run_name")
         }
         - {p_slug, *([cmp_slug] if cmp_slug else [])}
@@ -389,6 +447,11 @@ def gather_case_evidence(
         },
         "judgment_revision": len(judgments),
     }
+    for template in templates:
+        run = template["run_name"]
+        entries = (rendered_signature["primary"] if run == p_slug else rendered_signature["comparison"]
+                   if run == cmp_slug else rendered_signature["referenced_runs"].get(run, {}))
+        template["analysis_generation_id"] = (entries.get(template["recording"]) or {}).get("analysis_generation_id")
 
     from .evidence_map import get_evidence_map
 
@@ -444,7 +507,11 @@ def gather_case_evidence(
     # 2) Top focal example per recording
     # 3) Widespread burst contrast (if recording had widespread bursts)
     # 4) Candidate-free background control on the leading channel
-    requested_cards: list[dict[str, Any]] = list(active_clips)
+    requested_cards = [
+        {**row, "run_name": row["run_name"] or primary_run, "event_id": None, "center_seconds": None,
+         "source_only": row["channel_space"] == "acquired"}
+        for row in reviewed_intervals
+    ] + list(active_clips)
 
     for r in recs:
         s = bundles[r]["summary"]
@@ -496,18 +563,25 @@ def gather_case_evidence(
                 window_seconds=req_win,
                 return_base64=True,
                 highlight_interval=norm_iv,
+                source_only=bool(spec.get("source_only")),
                 display_text=redact,
                 display_names=(case_label, recording_labels[spec["recording"]]) if deidentify else None,
             )
             if (card.get("focus_event") or {}).get("id"):
                 ev_id_key = str(card["focus_event"]["id"])
             elif norm_iv is not None:
-                ev_id_key = f"iv:{round(norm_iv[0], 4)}:{round(norm_iv[1], 4)}"
+                ev_id_key = f"iv:{bool(spec.get('source_only'))}:{norm_iv[0]:.8f}:{norm_iv[1]:.8f}"
             else:
                 w0, w1 = float(card["window_seconds"][0]), float(card["window_seconds"][1])
                 ev_id_key = f"win:{round(w0, 3)}:{round(w1, 3)}"
             sig_key = (card["recording"], str(spec["run_name"]), card["channel"], ev_id_key)
             card["source_label"] = spec["source_label"]
+            card["source_only"] = bool(spec.get("source_only"))
+            if "opinions" in spec:
+                card["interval_opinions"] = spec["opinions"]
+                card["reference"] = spec["reference"]
+                card["channel_space"] = spec["channel_space"]
+                card["morphology_candidate_id"] = spec["morphology_candidate_id"]
             card["run_name"] = spec["run_name"]
             card["interval_seconds"] = norm_iv
             card_run = sanitize_slug(spec["run_name"])
@@ -542,6 +616,7 @@ def gather_case_evidence(
         if len(selected) >= max_cards:
             break
 
+    reserve_control = reserve_control and not (max_cards == 1 and reviewed_intervals)
     need_control = reserve_control and not any(c["view_mode"] == "background_control" for c in selected.values())
     if max_cards > 0 and (need_control or (not reserve_control and len(selected) < max_cards)):
         # An explicitly clipped control (including one on a comparison run) takes priority.
@@ -582,6 +657,15 @@ def gather_case_evidence(
         except Exception:
             continue
 
+    all_recordings = {**rec_models_all, **rec_models}
+    clinical_snapshots, clinical_signatures = capture_clinical_evidence(
+        store, cslug, all_recordings, reviewed_intervals, deidentify=deidentify
+    )
+    if clinical_signatures:
+        rendered_signature["registered_imaging_and_ei"] = clinical_signatures
+    match_digest = reviewed_match_digest(cslug, judgments, binding_ctx)
+    if match_digest:
+        rendered_signature["reviewed_morphology_templates"] = match_digest
     return CaseEvidence(
         store=store,
         case_slug=cslug,
@@ -595,7 +679,7 @@ def gather_case_evidence(
             r: {**b, "summary": annotate_summary_anatomy(b["summary"], anatomy_labels, recording=rec_models[r])}
             for r, b in bundles.items()
         },
-        rec_models={**rec_models_all, **rec_models},
+        rec_models=all_recordings,
         cross_rec=cross_rec,
         branch_cmps=branch_cmps,
         cards=list(selected.values()),
@@ -604,10 +688,47 @@ def gather_case_evidence(
         overlay_doc=overlay_doc,
         anatomy_labels=anatomy_labels,
         judgments=judgments,
+        reviewed_intervals=reviewed_intervals,
+        clinical_snapshots=clinical_snapshots,
         binding_ctx=binding_ctx,
         open_questions=open_questions,
         evidence_maps=maps,
         rendered_signature=rendered_signature,
+    )
+
+
+def render_evidence_sheet(evidence: CaseEvidence, export_hash: str, *, offline_package: str | None = None,
+                          timing_links: dict[tuple[str, int], str] | None = None,
+                          template_links: dict[int, str] | None = None) -> str:
+    display = evidence.display_text or str
+    sections = []
+    for name, snapshot in evidence.clinical_snapshots.items():
+        for title, lines, images in snapshot.sections(include_missing=offline_package is not None):
+            bullets = []
+            for idx, line in enumerate(lines):
+                content = html.escape(display(line))
+                link = (timing_links or {}).get((name, idx)) if title == "Ictal recruitment timing" else None
+                if link:
+                    content = f'<a href="{html.escape(link, quote=True)}" target="_blank" rel="noopener noreferrer">{content}</a>'
+                bullets.append(f"<li>{content}</li>")
+            figures = "".join(
+                f'<figure><img alt="{mod.upper()} axial contact detail" '
+                f'style="max-width:180px;width:100%;image-rendering:pixelated" '
+                f'src="data:image/png;base64,{png}"><figcaption>{mod.upper()}</figcaption></figure>'
+                for mod, png in images.items()
+            )
+            label = html.escape(evidence.recording_labels[name])
+            sections.append(f"<section><h2>{title} · {label}</h2><ul>{''.join(bullets)}</ul>{figures}</section>")
+    return _render_sheet_html(
+        store=evidence.store, case_slug=evidence.case_slug, case_label=evidence.case_label, recording_labels=evidence.recording_labels,
+        display_text=evidence.display_text, primary_run=evidence.primary_run, workspace_id=evidence.store.workspace_id, export_hash=export_hash,
+        recs=evidence.recs, bundles=evidence.bundles,
+        rec_models={r: evidence.rec_models[r] for r in evidence.recs},
+        cross_rec=evidence.cross_rec, branch_cmps=evidence.branch_cmps, cards=evidence.cards,
+        spatial_fig=evidence.spatial_fig, overlay_conc=evidence.overlay_conc, anatomy_labels=evidence.anatomy_labels,
+        judgments=evidence.judgments, binding_ctx=evidence.binding_ctx, open_questions=evidence.open_questions,
+        evidence_maps=evidence.evidence_maps, review_roles=evidence.review_roles, reviewed_intervals=evidence.reviewed_intervals,
+        clinical_sections="".join(sections), offline_package=offline_package, template_links=template_links,
     )
 
 
@@ -636,16 +757,7 @@ def export_case_sheet(
         f"{store.workspace_id}:{cslug}:{primary_run}:{gen_ts}:{secrets.token_hex(4)}".encode("utf-8")
     ).hexdigest()[:16]
 
-    html_str = _render_sheet_html(
-        store=store, case_slug=cslug, case_label=case_label, recording_labels=evidence.recording_labels,
-        display_text=redact, primary_run=primary_run, workspace_id=store.workspace_id, export_hash=export_hash,
-        recs=evidence.recs, bundles=evidence.bundles,
-        rec_models={r: evidence.rec_models[r] for r in evidence.recs},
-        cross_rec=evidence.cross_rec, branch_cmps=evidence.branch_cmps, cards=evidence.cards,
-        spatial_fig=evidence.spatial_fig, overlay_conc=evidence.overlay_conc, anatomy_labels=evidence.anatomy_labels,
-        judgments=evidence.judgments, binding_ctx=evidence.binding_ctx, open_questions=evidence.open_questions,
-        evidence_maps=evidence.evidence_maps, review_roles=evidence.review_roles,
-    )
+    html_str = render_evidence_sheet(evidence, export_hash)
 
     exp_dir = store.case_dir(cslug) / "exports"
     exp_dir.mkdir(parents=True, exist_ok=True)
@@ -654,8 +766,13 @@ def export_case_sheet(
     out_path = exp_dir / f"{case_label}_{run_slug}{ending}"
     html_bytes = html_str.encode("utf-8")
     tmp_path = exp_dir / f".{out_path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-    tmp_path.write_bytes(html_bytes)
-    tmp_path.replace(out_path)
+    try:
+        tmp_path.write_bytes(html_bytes)
+        if clinical_evidence_signatures(store, cslug) != evidence.rendered_signature.get("registered_imaging_and_ei", {}):
+            raise ToolkitError("case_evidence_changed", "Registered imaging or cached ictal timing changed during sheet export.")
+        tmp_path.replace(out_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
     # Record out-of-workspace HMAC-SHA256 trust entry bound strictly to the EXACT `rendered_signature`
     # loaded at the start of export_case_sheet (NEVER re-read disk after rendering -> zero TOCTOU race!).
@@ -706,6 +823,10 @@ def _render_sheet_html(
     open_questions: list[str],
     review_roles: dict[str, str],
     evidence_maps: dict[str, dict[str, Any]] | None = None,
+    reviewed_intervals: list[dict[str, Any]] | None = None,
+    template_links: dict[int, str] | None = None,
+    offline_package: str | None = None,
+    clinical_sections: str = "",
 ) -> str:
     def _e(val: Any) -> str:
         text = "" if val is None else str(val)
@@ -894,17 +1015,18 @@ def _render_sheet_html(
                     raw_rate = f" ({float(c['raw_rate_per_min']):.2f}/min)" if c.get("raw_rate_per_min") is not None else ""
                     detections = "detection" if c["raw_count"] == 1 else "detections"
                     tds += (
-                        f"<td>{rank}{_fmt_rate_cell(c['focal_count'], c['analyzed_seconds'], c['focal_rate_per_min'])} · "
-                        f"<span class='muted'>{c['raw_count']} {detections} total{raw_rate}</span>{_e(_anatomy_suffix(c))}</td>"
+                        f"<td data-anchor-type='channel_row' data-section='Active Channel Consistency' "
+                        f"data-channel='{_e(row['channel'])}' data-recording='{_rec(r)}' data-run-name='{_e(primary_run)}'>"
+                        f"{rank}{_fmt_rate_cell(c['focal_count'], c['analyzed_seconds'], c['focal_rate_per_min'])} · "
+                        f"<span class='muted'>{c['raw_count']} {detections} total{raw_rate}</span>{_e(_anatomy_suffix(c))}"
+                        "<span class='row-tools live-ui'>"
+                        "<button type='button' class='row-chip' data-act='jump_waveform' title='Inspect this recording in Reader'>↗ Wave</button>"
+                        "<button type='button' class='row-chip' data-act='ask_anchor' title='Ask about this recording'>💬 Ask</button>"
+                        "</span></td>"
                     )
             trows += (
-                f"<tr class='ch-row' data-anchor-type='channel_row' data-section='Active Channel Consistency' "
-                f"data-channel='{_e(row['channel'])}' data-recording='{_rec(recs[0])}'>"
-                f"<td><div class='ch-cell'><span><strong>{_e(row['channel'])}</strong>{_shaft_badge(row)}{_tag_html(row['channel'])}</span>"
-                f"<span class='row-tools live-ui'>"
-                f"<button type='button' class='row-chip' data-act='jump_waveform' title='Inspect waveforms in Reader'>↗ Wave</button>"
-                f"<button type='button' class='row-chip' data-act='ask_anchor' title='Comment or ask Agent about this channel'>💬 Ask</button>"
-                f"</span></div></td>{tds}</tr>"
+                f"<tr class='ch-row'><td><strong>{_e(row['channel'])}</strong>"
+                f"{_shaft_badge(row)}{_tag_html(row['channel'])}</td>{tds}</tr>"
             )
         table_sec = f"""
         <section>
@@ -1089,7 +1211,7 @@ def _render_sheet_html(
                 center_attr = ""
                 span_tag = ""
             c_html += f"""
-            <div class="fig-card keep-together" data-anchor-type="figure" data-section="Signal &amp; Time-Frequency Evidence" data-recording="{_rec(c['recording'])}" data-run-name="{_e(card_run)}" data-channel="{_e(c['channel'])}" data-event-id="{_e(ev_id)}" data-start-seconds="{_e(start_attr)}" data-end-seconds="{_e(end_attr)}" data-center-seconds="{_e(center_attr)}" data-quoted="{_rec(c['recording'])} · {_e(c['channel'])} ({_e(card_run)}) · {_e(c.get('source_label'))}{_e(span_tag)}">
+            <div class="fig-card keep-together" data-anchor-type="figure" data-section="Signal &amp; Time-Frequency Evidence" data-source-only="{int(bool(c.get('source_only')))}" data-recording="{_rec(c['recording'])}" data-run-name="{_e(card_run)}" data-channel="{_e(c['channel'])}" data-event-id="{_e(ev_id)}" data-start-seconds="{_e(start_attr)}" data-end-seconds="{_e(end_attr)}" data-center-seconds="{_e(center_attr)}" data-quoted="{_rec(c['recording'])} · {_e(c['channel'])} ({_e(card_run)}) · {_e(c.get('source_label'))}{_e(span_tag)}">
               <img src="data:image/png;base64,{c['png_base64']}" alt="{_e(c['channel'])}" />
               <div class="fig-cap">
                 <strong>{_rec(c['recording'])} · {_e(c['channel'])}</strong>{_e(_anatomy_suffix(c))}{run_tag}{_e(span_tag)} · {_e(c.get('source_label'))}
@@ -1197,13 +1319,15 @@ def _render_sheet_html(
 
     lim_items = "".join(f"<li>{_e(x)}</li>" for x in prov0.limitations[:5]) if prov0.limitations else "<li>Preserve original acquisition reference and per-channel coverage limits.</li>"
 
-    if display_text:
+    if display_text or offline_package is not None:
         live_css = ".live-ui { display:none !important; }"
         live_section = ""
         share_line = (
             "<p><strong>De-identified export</strong> · Native patient names, codes and birth dates are withheld. "
             "Sharing labels replace source case and recording names.</p>"
-        )
+        ) if display_text else "<p><strong>Identified local case package</strong> · For local case discussion.</p>"
+        if offline_package is not None:
+            share_line += offline_package
     else:
         live_css = _LIVE_REPORT_CSS
         report_meta_json = json.dumps(
@@ -1224,6 +1348,50 @@ def _render_sheet_html(
         live_section = f"{_LIVE_REPORT_HTML}\n<script>window.__BRAINLENS_REPORT__ = {report_meta_json};</script>\n<script>{_LIVE_REPORT_SCRIPT}</script>"
         share_line = ""
 
+    interval_section = ""
+    if reviewed_intervals:
+        rows = []
+        for item in reviewed_intervals:
+            a, b = item["interval_seconds"]
+            opinion_parts = []
+            for op in item["opinions"]:
+                detail = []
+                for match in op["matches"]:
+                    line = _e(match_description(match, recording_labels))
+                    link = (template_links or {}).get(match["review_index"])
+                    if link:
+                        line += (f" <a href='{html.escape(link, quote=True)}' rel='noopener noreferrer' "
+                                 "target='_blank'>Open template</a>")
+                    elif match["available"] and not display_text and not offline_package:
+                        lo, hi = match["interval_seconds"]
+                        params = {"case": case_slug, "recording": match["recording"],
+                                  "recording_fingerprint": match["recording_fingerprint"],
+                                  "run": match["run_name"] or primary_run, "view": "reader",
+                                  "channel": match["channel"], "center_seconds": (lo + hi) / 2,
+                                  "span_seconds": hi - lo, "source_only": int(match["channel_space"] == "acquired")}
+                        if match["analysis_signature"]:
+                            params["analysis_signature"] = match["analysis_signature"]
+                        if match.get("analysis_generation_id"):
+                            params["analysis_generation_id"] = match["analysis_generation_id"]
+                        line += (f" <a class='row-chip live-ui' target='_top' href='/?{html.escape(urlencode(params))}'>"
+                                 "Open template</a>")
+                    detail.append(f"<li>{line}</li>")
+                history = "<ul>" + "".join(detail) + "</ul>" if detail else ""
+                opinion_parts.append(f"{_e(op['role'])} · {_e(op['author'])} · <strong>{_e(op['verdict'])}</strong>{history}")
+            opinions = "<br>".join(opinion_parts)
+            rows.append(f"<tr data-anchor-type='interval' data-section='Reviewed waveform intervals' "
+                        f"data-recording='{_rec(item['recording'])}' data-channel='{_e(item['channel'])}' "
+                        f"data-run-name='{_e(item['run_name'] or primary_run)}' "
+                        f"data-source-only='{int(item['channel_space'] == 'acquired')}' "
+                        f"data-start-seconds='{a}' data-end-seconds='{b}'>"
+                        f"<td>{_rec(item['recording'])}</td><td>{_e(item['channel'])} "
+                        "<button type='button' class='row-chip live-ui' data-act='jump_waveform'>↗ Wave</button></td>"
+                        f"<td>{a:.5f}–{b:.5f}</td><td>{_e(item['reference'])} · {_e(item['channel_space'])}</td>"
+                        f"<td>{_e(item['source_label'])}</td><td>{opinions}</td></tr>")
+        interval_section = ("<section><h2>Reviewed waveform intervals</h2><table><thead><tr>"
+                            "<th>Recording</th><th>Channel</th><th>Window (s)</th><th>Reference</th>"
+                            "<th>Source</th><th>Reader judgments</th></tr></thead><tbody>"
+                            + "".join(rows) + "</tbody></table></section>")
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1309,7 +1477,9 @@ def _render_sheet_html(
   {table_sec}{_shared(''.join(_evidence_map_section(doc) for doc in (evidence_maps or {}).values()))}
   {sens_sec}
   {spatial_sec}
+  {clinical_sections}
   {cards_sec}
+  {interval_section}
   {_shared(_reader_agreement_section(store, case_slug, sanitize_slug(primary_run), bundles, judgments, binding_ctx))}
   {notes_sec}
   <footer>
@@ -1507,10 +1677,10 @@ _LIVE_REPORT_HTML = """
 
 <button type="button" id="selPopBtn" class="sel-pop live-ui">💬 Annotate / Ask Agent</button>
 
-<button type="button" id="agentTrayBtn" class="tray-pill live-ui" title="View report annotations synced with Agent">
+<button type="button" id="agentTrayBtn" class="tray-pill live-ui" title="View queued annotations and agent replies">
   <span id="trayStatusDot" class="tray-dot"></span>
-  <span id="trayStatusLbl">Agent Sync</span>
-  <span id="agentTrayCount" class="tray-count zero">Synced</span>
+  <span id="trayStatusLbl">Review inbox</span>
+  <span id="agentTrayCount" class="tray-count zero">No pending items</span>
 </button>
 
 <div id="agentTrayDrawer" class="tray-drawer live-ui" role="dialog" aria-label="Agent Review Inbox">
@@ -1620,7 +1790,7 @@ _LIVE_REPORT_SCRIPT = """
       if (el) el.classList.toggle("offline", !online);
     });
     const lbl = $("trayStatusLbl");
-    if (lbl) lbl.textContent = sessionExpired ? "Reload Needed" : (online ? "Agent Sync" : "Reconnecting…");
+    if (lbl) lbl.textContent = sessionExpired ? "Reload Needed" : (online ? "Review inbox" : "Reconnecting…");
     renderInbox();
   }
 
@@ -1727,7 +1897,7 @@ _LIVE_REPORT_SCRIPT = """
         cntEl.textContent = `${claimedCount} in review`;
         cntEl.classList.remove("zero");
       } else {
-        cntEl.textContent = "Synced";
+        cntEl.textContent = "No pending items";
         cntEl.classList.add("zero");
       }
     }
@@ -1835,6 +2005,7 @@ _LIVE_REPORT_SCRIPT = """
     if (window.parent && window.parent !== window) {
       window.parent.postMessage({
         type: "brainlens_jump_waveform",
+        source_only: Boolean(anchor.source_only),
         case: META.case,
         recording: rec,
         run_name: rname,
@@ -1853,6 +2024,7 @@ _LIVE_REPORT_SCRIPT = """
       view: "reader",
     });
     if (ch) qs.set("channel", ch);
+    if (anchor.source_only) qs.set("source_only", "1");
     if (evId) qs.set("event_id", evId);
     if (!evId && Number.isFinite(ctr)) {
       const span = (Number.isFinite(s0) && Number.isFinite(s1) && s1 > s0) ? (s1 - s0) : 0;
@@ -1952,6 +2124,7 @@ _LIVE_REPORT_SCRIPT = """
       run_name: host.getAttribute("data-run-name") || META.primary_run || "baseline",
       channel: host.getAttribute("data-channel") || "",
       event_id: host.getAttribute("data-event-id") || "",
+      source_only: host.getAttribute("data-source-only") === "1",
       start_seconds: rawS0 !== null && rawS0 !== "" ? Number(rawS0) : null,
       end_seconds: rawS1 !== null && rawS1 !== "" ? Number(rawS1) : null,
       center_seconds: rawCtr !== null && rawCtr !== "" ? Number(rawCtr) : null,

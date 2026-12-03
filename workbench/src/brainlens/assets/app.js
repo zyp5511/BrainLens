@@ -101,6 +101,7 @@
     calKey: "",
     baseUvLane: null,
     montage: urlParams.get("montage") || "acquired",
+    polarity: "positive_up", // "positive_up" | "negative_up"; a display-only sign flip of every trace
     dispFilter: urlParams.get("band") || "broadband",
     customLff: null,
     customHff: null,
@@ -166,6 +167,7 @@
     mcRenderedSeq: -1,
     navigationMarker: null,
     triadReqSeq: 0,
+    renderedTriadRequest: null,
     queueReqSeq: 0,
     overviewCmpSeq: 0,
     sheetBuildSeq: 0,
@@ -173,7 +175,8 @@
     contextSwitching: false,
     savingTargets: new Set(),
     pendingViewRefresh: false,
-    pendingActionCount: 0,
+    agentPresence: null,
+    presenceRequest: 0,
     sseConnected: false,
     sseEverOpened: false,
     needsRefreshOnReconnect: false,
@@ -192,6 +195,19 @@
     lastDraftKey: "",
     lastQuestionCase: "",
   };
+
+  // Display montages and polarity keep their own state; the reader only merges their request parameters.
+  const displayMontages = window.createDisplayMontages({
+    state: () => st,
+    reload: () => loadMultichannelCanvas(),
+    toast,
+    getJSON,
+  });
+
+  // A display pair keeps its own label; the acquired lead it was built from still highlights as the focus row.
+  function isFocusRow(tr) {
+    return tr.channel_name === st.channel || (Boolean(tr.pair) && tr.source_channel === st.channel);
+  }
 
   function draftKeyFor(caseSlug, rec, run, itemId) {
     return `${caseSlug || ""}|${rec || ""}|${run || ""}|${itemId || "window"}`;
@@ -268,6 +284,9 @@
   }
 
   function clearCaseDisplayForSwitch(isNewCase, status) {
+    ++st.presenceRequest;
+    st.agentPresence = null;
+    renderSyncBadge();
     st.caseStatus = status;
     renderCaseStatus();
     $("agreementResults").replaceChildren();
@@ -275,6 +294,11 @@
     st.reviewProgress = null;
     $("reviewSetProgress").textContent = "";
     evidencePanel.clear();
+    morphologyReview.clear();
+    imagingPanel.reset();
+    reviewAnnotations?.reset();
+    eventAverage.reset();
+    triggerEvents.reset();
     ["mcCanvas", "triadCanvas", "readerMinimapCanvas", "spatialCanvas", "overviewTimelineCanvas"].forEach((cid) => {
       const c = $(cid);
       if (!c) return;
@@ -484,10 +508,17 @@
   }
 
   function beginContextSwitch(isNewCase = false) {
+    videoPanel.reset();
+    $("videoSyncPanel").hidden = true;
     questions.clear();
+    morphologyReview.clear();
+    qcDraft.onContextSwitch();
     st.mcRenderedSeq = -1;
     st.navigationMarker = null;
     longPanels.clear();
+    spectrumPanel.clear();
+    eventAverage.reset();
+    triggerEvents.reset();
     setSourceNavigation(false);
     st.caseStatus = null;
     st.agreementSeq++;
@@ -598,21 +629,61 @@
       syncEl.title = t("Live event stream disconnected — attempting automatic reconnection");
       return;
     }
-    const pCnt = Number(st.pendingActionCount || 0);
-    syncEl.innerHTML = pCnt > 0
-      ? `<span class="sync-led"></span> ${t("Linked")} · <strong>${pCnt}</strong>`
-      : `<span class="sync-led"></span> ${t("Linked")}`;
-    syncEl.title = pCnt > 0
-      ? t("{count} pending report annotation(s) queued for Agent review", { count: pCnt })
-      : t("Synchronized live via SSE with Claude / Codex / Antigravity MCP");
+    const p = st.agentPresence;
+    if (!p || p.case !== st.caseSlug) {
+      syncEl.textContent = t("Workbench online");
+      syncEl.title = t("Browser connected. Agent listener status is unavailable.");
+      return;
+    }
+    const label = p.claimed_count ? t("Claimed · {count}", { count: p.claimed_count })
+      : p.pending_count ? t("Queued · {count}", { count: p.pending_count })
+      : p.listening ? t("Agent listening") : t("Agent idle");
+    syncEl.textContent = label;
+    if (p.listening) {
+      const led = document.createElement("span");
+      led.className = "sync-led";
+      led.setAttribute("aria-hidden", "true");
+      syncEl.prepend(led);
+    }
+    const connection = p.listening ? t("An agent is waiting for this case.")
+      : t("No agent is waiting for this case. Questions stay in the queue.");
+    syncEl.title = connection + " " + t("{pending} queued · {claimed} claimed", {
+      pending: p.pending_count, claimed: p.claimed_count,
+    });
+  }
+
+  async function refreshAgentPresence() {
+    const seq = ++st.presenceRequest;
+    const caseSlug = st.caseSlug;
+    if (st.blinded || st.sessionExpired || !caseSlug || !st.sseConnected) {
+      st.agentPresence = null;
+      renderSyncBadge();
+      return;
+    }
+    try {
+      const data = await getJSON("/api/agent-presence", { case: caseSlug });
+      if (seq !== st.presenceRequest || st.blinded || !st.sseConnected || st.caseSlug !== caseSlug) return;
+      st.agentPresence = data.case === caseSlug && data.workspace_id === WORKSPACE_ID ? data : null;
+    } catch (_) {
+      if (seq !== st.presenceRequest) return;
+      st.agentPresence = null;
+    }
+    renderSyncBadge();
   }
 
   function updateBlindingControls() {
+    $("findSimilarBtn").hidden = $("manualEventBtn").hidden = $("annotateSelectionBtn").hidden = st.blinded;
+    if ($("stageGlobalIntBtn")) $("stageGlobalIntBtn").hidden = st.blinded;
+    if ($("stageScopedIntBtn")) $("stageScopedIntBtn").hidden = st.blinded;
+    if (st.blinded) qcDraft.onContextSwitch(); else qcDraft.sync();
     $("blindedToggle").checked = st.blinded;
     document.querySelector('#viewNav [data-view="sheet"]').disabled = st.blinded;
     $("jumpToSheetBtn").disabled = st.blinded;
     $("agreementPanel").classList.toggle("hidden", st.blinded || !st.active?.run_summary);
     renderSyncBadge();
+    if (typeof reviewAnnotations !== "undefined") reviewAnnotations.sync();
+    eventAverage.sync();
+    triggerEvents.sync();
   }
 
   let identityRefreshTimer;
@@ -629,7 +700,8 @@
     st.cmpData = null;
     st.active = null;
     st.deferredUiSync = null;
-    st.pendingActionCount = 0;
+    ++st.presenceRequest;
+    st.agentPresence = null;
     if (identityChanged || st.blinded) {
       st.draftNotes = {};
       st.draftQuestions = {};
@@ -820,6 +892,7 @@
     const first = !readerRecordingKey;
     readerRecordingKey = key;
     const spec = active.recording_spec;
+    displayMontages.recordingChanged();
     if (spec?.modality === "scalp") {
       // Remember the depth reader's settings across a visit to a scalp recording.
       if (!depthReaderSettings) {
@@ -871,6 +944,15 @@
         lite: opts.lite ? "1" : "",
       });
       if (reqSeq !== st.bootReqSeq) return;
+      if (opts.sourceBinding) {
+        const binding = opts.sourceBinding, active = boot.active;
+        if (!active || active.case !== reqCase || active.active_recording !== reqRec ||
+            active.recording_spec?.fingerprint !== binding.fingerprint ||
+            (binding.signature && (active.active_run !== reqRun || active.run_analysis_signature !== binding.signature)) ||
+            (binding.generation && active.run_analysis_generation_id !== binding.generation)) {
+          throw new Error(t("The original recording or run differs from this snapshot."));
+        }
+      }
       st.cases = boot.cases || [];
       if (!opts.lite || (boot.available_inputs && boot.available_inputs.length)) {
         st.availInputs = boot.available_inputs || [];
@@ -879,10 +961,6 @@
       st.cohorts = boot.cohorts || [];
       if (boot.ui_state) {
         if (boot.ui_state.seq && !st.deferredUiSync) st.uiSeq = Math.max(st.uiSeq, boot.ui_state.seq);
-        if (boot.ui_state.pending_action_count !== undefined) {
-          st.pendingActionCount = Number(boot.ui_state.pending_action_count || 0);
-          renderSyncBadge();
-        }
       }
 
       if (!opts.lite) renderOpenModal();
@@ -905,6 +983,7 @@
       st.loadedRecSlug = boot.active.active_recording || "";
       st.loadedRunName = boot.active.active_run || "baseline";
       st.caseSlug = boot.active.case;
+      if (st.agentPresence?.case !== st.caseSlug) refreshAgentPresence();
       st.recording = boot.active.active_recording;
       st.runName = boot.active.active_run || "baseline";
       applyRecordingDefaults(boot.active);
@@ -948,8 +1027,14 @@
         st.startSec = betweenReaderBounds(opts.focusStart);
         st.viewStartSec = st.startSec;
       }
+      if (opts.sourceOnly !== undefined && st.view === "reader") {
+        setSourceNavigation(opts.sourceOnly);
+        st.shaft = resolveChannelShaft(st.channel) || "ALL";
+        st.hiddenChannels.delete(st.channel);
+      }
       stashAndSwapDrafts(st.caseSlug, st.recording, st.runName);
       renderHeaderControls();
+      qcDraft.sync();
       switchView(st.view, false);
       if (!opts.skipRender) {
         await renderActiveView(Number.isFinite(opts.focusStart)
@@ -965,6 +1050,7 @@
           if (failedNewCase) st.loadedCaseSlug = "";
           document.querySelectorAll("#recPills button").forEach((btn) => btn.classList.remove("active"));
           closeAndUnbindCaseModals();
+          qcDraft.onContextSwitch();
           const { caseSlug, recording, runName } = st;
           clearCaseDisplayForSwitch(failedNewCase, () => t("Failed to load {context} — previous display cleared; retry switching to reload.", {
             context: `${caseSlug || t("case")}${recording ? ` / ${recording}` : ""}${runName ? ` (${runName})` : ""}`,
@@ -1175,6 +1261,7 @@
         st.montage = "acquired";
         msel.value = "acquired";
       }
+      displayMontages.syncOptions(effMode);
     }
     renderOverlayBar();
   }
@@ -1183,9 +1270,16 @@
     if (st.blinded && vname === "sheet") vname = "reader";
     if (vname !== "reader") setSourceNavigation(false);
     st.view = vname;
+    videoPanel.sync();
+    spectrumPanel.sync();
+    eventAverage.sync();
+    triggerEvents.sync();
+    reviewAnnotations?.sync();
     document.documentElement.removeAttribute("data-init-view");
     document.querySelectorAll(".view-tab").forEach((b) => {
-      b.classList.toggle("active", b.getAttribute("data-view") === vname);
+      const current = b.getAttribute("data-view") === vname;
+      b.classList.toggle("active", current);
+      b.setAttribute("aria-current", current ? "page" : "false");
     });
     document.querySelectorAll(".view-pane").forEach((sec) => {
       sec.classList.toggle("active", sec.id === `view-${vname}`);
@@ -1263,6 +1357,7 @@
       else loadAgreement();
     }
     evidencePanel.sync(Boolean(rsum));
+    imagingPanel.sync();
     longPanels.sync(languageChanged);
     questions.render();
     if (!rsum) {
@@ -2243,6 +2338,15 @@
     ctx.lineWidth = 1.6;
     ctx.strokeRect(vx0, 2, vx1 - vx0, h - 4);
 
+    // Acquisition markers and local annotations on the global timeline (labelled, never detections).
+    reviewAnnotations.drawMinimapOverlays(ctx, {
+      padL, pw, h, dur, xOf, theme: st.theme, blinded: st.blinded,
+      recordingSpec: st.active?.recording_spec,
+      data: st.active?.recording_spec ? {
+        case: st.caseSlug, recording: st.recording, recording_fingerprint: st.active.recording_spec.fingerprint,
+      } : null,
+    });
+
     const ro = $("minimapReadout");
     if (ro) {
       const screenTag = partialScreen ? t(" ({start}–{end}s screened)", { start: Math.round(screenedStart), end: Math.round(screenedEnd) }) : "";
@@ -2382,7 +2486,7 @@
     const ph = Math.max(20, canvas.getBoundingClientRect().height - 22 - MC_PAD_B);
     const { rowH, maxScrollY } = computeMcVerticalLayout(traces, ph);
     if (maxScrollY <= 0) { st.scrollY = 0; return; }
-    const idx = traces.findIndex((tr) => tr.channel_name === st.channel);
+    const idx = traces.findIndex((tr) => isFocusRow(tr));
     if (idx < 0) return;
     const rowTop = idx * rowH;
     const rowBot = rowTop + rowH;
@@ -2404,6 +2508,7 @@
       : (shaftKey.includes(",") ? shaftKey.replace(/,/g, " + ") : t("Shaft {name}", { name: shaftKey }));
     const mb = $("montageNotice");
     $("readerFilterReadout").textContent = describeDisplayFilter(data);
+    displayMontages.sync(data);
     if (data.montage_notice) {
       mb.textContent = data.montage_notice;
       mb.classList.remove("hidden");
@@ -2442,6 +2547,7 @@
         display_lff: st.dispFilter === "custom" ? st.customLff : null,
         display_hff: st.dispFilter === "custom" ? st.customHff : null,
         display_notch: st.dispNotch ? "1" : "0",
+        ...displayMontages.requestParams(),
       });
       if (seq !== st.mcReqSeq || reqCase !== st.caseSlug || reqRec !== st.recording || reqRun !== st.runName) return;
       st.mcData = data;
@@ -2464,6 +2570,7 @@
       if (ensureFocusVisible) scrollFocusChannelIntoView(isAll);
       drawMultichannel(true);
       drawReaderMinimap();
+      spectrumPanel.sync();
     } catch (err) {
       if (seq === st.mcReqSeq) toast(() => t("Waveform load error: {message}", { message: err.message }), 4000);
     }
@@ -2491,7 +2598,8 @@
     const lastVis = Math.min(traces.length - 1, Math.ceil((st.scrollY + ph) / rowH) + 1);
     const chGainSig = Object.entries(st.channelGain).filter(([, v]) => v !== 1).map(([k, v]) => `${k}:${v}`).join(",");
     const hiddenSig = [...st.hiddenChannels].sort().join(",");
-    const baseKey = `${st.mcReqSeq}|${pw}|${rowH.toFixed(2)}|${dpr}|${st.theme}|${uvLane.toFixed(2)}|${st.channel || ""}|${chGainSig}|${hiddenSig}`;
+    const qcSig = qcDraft.visualSignature();
+    const baseKey = `${st.mcReqSeq}|${pw}|${rowH.toFixed(2)}|${dpr}|${st.theme}|${uvLane.toFixed(2)}|${st.channel || ""}|${chGainSig}|${hiddenSig}|${qcSig}`;
     if (
       st.mcBaseCanvas &&
       st.mcBaseKey === baseKey &&
@@ -2532,8 +2640,12 @@
     for (let i = bufFirst; i <= bufLast; i++) {
       const tr = traces[i];
       const ly = (i - bufFirst) * rowH;
-      const isFocus = tr.channel_name === st.channel;
-      if (isFocus) {
+      const isFocus = isFocusRow(tr);
+      const isStagedBad = qcDraft.isTraceStagedBad(tr);
+      if (isStagedBad) {
+        octx.fillStyle = st.theme === "dark" ? "rgba(217, 119, 6, 0.14)" : "rgba(217, 119, 6, 0.10)";
+        octx.fillRect(0, ly, pw, rowH);
+      } else if (isFocus) {
         octx.fillStyle = colAccentSoft;
         octx.fillRect(0, ly, pw, rowH);
       } else if (i % 2 === 1) {
@@ -2561,12 +2673,20 @@
     for (let i = bufFirst; i <= bufLast; i++) {
       const tr = traces[i];
       const ym = (i - bufFirst + 0.5) * rowH;
-      const isFocus = tr.channel_name === st.channel;
+      const isFocus = isFocusRow(tr);
+      const isStagedBad = qcDraft.isTraceStagedBad(tr);
       const chMult = readerScales.fixed() ? 1 : (st.channelGain[tr.channel_name] || 1);
       const effUvLane = uvLane / chMult;
 
-      octx.strokeStyle = isFocus ? colAccent : colTrace;
-      octx.lineWidth = isFocus ? 1.25 : 0.92;
+      octx.save();
+      if (isStagedBad) {
+        octx.strokeStyle = st.theme === "dark" ? "rgba(148, 163, 184, 0.68)" : "rgba(100, 116, 139, 0.62)";
+        octx.lineWidth = isFocus ? 1.15 : 0.9;
+        octx.setLineDash([4, 2]);
+      } else {
+        octx.strokeStyle = isFocus ? colAccent : colTrace;
+        octx.lineWidth = isFocus ? 1.25 : 0.92;
+      }
       octx.beginPath();
       let down = false;
       const ts = tr.times, vs = tr.values_uv;
@@ -2580,6 +2700,7 @@
         else octx.lineTo(x, ym - dy);
       }
       octx.stroke();
+      octx.restore();
     }
 
     st.mcBaseKey = baseKey;
@@ -2613,8 +2734,8 @@
     const scrollY = st.scrollY;
 
     // Only the displayed response can establish the Auto baseline during a pending filter change.
-    const calKey = [d.case, d.recording, d.run_name, d.requested_montage, d.requested_display_filter,
-      d.requested_display_lff, d.requested_display_hff, d.display_notch].join("|");
+    const calKey = [d.case, d.recording, d.run_name, d.requested_montage, d.requested_montage_digest, d.polarity,
+      d.requested_display_filter, d.requested_display_lff, d.requested_display_hff, d.display_notch].join("|");
     if (st.calKey !== calKey || !st.baseUvLane) {
       st.baseUvLane = computeMedianP95Uv(traces);
       st.calKey = calKey;
@@ -2681,7 +2802,7 @@
     if (triadWin) {
       ctx.fillStyle = st.theme === "dark" ? "rgba(56, 189, 248, 0.08)" : "rgba(29, 78, 216, 0.06)";
       ctx.fillRect(triadWin.x0, padT, triadWin.x1 - triadWin.x0, ph);
-      const focusIdx = traces.findIndex((tr) => tr.channel_name === triadWin.ch);
+      const focusIdx = traces.findIndex((tr) => tr.channel_name === triadWin.ch || tr.source_channel === triadWin.ch);
       if (focusIdx >= 0) {
         const fy = yOfRow(focusIdx);
         if (fy + rowH >= padT && fy <= padT + ph) {
@@ -2721,6 +2842,12 @@
       ctx.lineWidth = ev.id === st.selectedItemId ? 2.0 : 1.1;
       ctx.strokeRect(xa, y0, xb - xa, bh);
       st.mcBoxes.push({ x0: xa - 3, x1: xb + 3, y0, y1: y0 + bh, ev });
+    });
+
+    // Recording-scoped acquisition markers + local free-label annotations (never detection boxes).
+    reviewAnnotations.drawWaveformOverlays(ctx, {
+      data: d, traces, padL, padT, pw, ph, rowH, t0: t0 + previewShiftSec, t1: t1 + previewShiftSec,
+      xOf, yOfRow, theme: st.theme, blinded: st.blinded, recordingSpec: st.active?.recording_spec,
     });
 
     // Exclude / Clip interval selection overlay (strictly anchored in time & active context!)
@@ -2770,6 +2897,9 @@
       }
     }
 
+    // Staged QC draft bad-interval overlays (amber dashed, distinct from applied red QC shading)
+    qcDraft.drawCanvasOverlays(ctx, { traces, xOf, yOfRow, rowH, padL, padT, pw, ph });
+
     // Real-time Hover Vertical Crosshair
     if (st.mcHover && !(st.panDrag && st.panDrag.active)) {
       ctx.save();
@@ -2796,7 +2926,7 @@
       const tr = traces[i];
       const ry = yOfRow(i);
       const ym = ry + 0.5 * rowH;
-      const isFocus = tr.channel_name === st.channel;
+      const isFocus = isFocusRow(tr);
       const chMult = readerScales.fixed() ? 1 : (st.channelGain[tr.channel_name] || 1);
       if (i > 0 && traces[i - 1].display_shaft !== tr.display_shaft) {
         ctx.save();
@@ -2809,20 +2939,29 @@
         ctx.stroke();
         ctx.restore();
       }
-      const lblTxt = tr.display_label.slice(0, 10) + (chMult !== 1 ? ` ×${chMult}` : "");
-      if (isFocus) {
+      const stagedBadNames = qcDraft.traceStagedBadNames(tr);
+      const isStagedBad = stagedBadNames.length > 0;
+      const lblTxt = (isStagedBad ? "× " : "") + tr.display_label.slice(0, isStagedBad ? 8 : 10) + (chMult !== 1 ? ` ×${chMult}` : "");
+      if (isStagedBad) {
+        ctx.fillStyle = st.theme === "dark" ? "rgba(217, 119, 6, 0.24)" : "rgba(217, 119, 6, 0.16)";
+        ctx.beginPath();
+        ctx.roundRect(5, ym - 9, padL - 12, 18, 5);
+        ctx.fill();
+      } else if (isFocus) {
         ctx.fillStyle = colAccentSoft;
         ctx.beginPath();
         ctx.roundRect(5, ym - 9, padL - 12, 18, 5);
         ctx.fill();
       }
-      ctx.fillStyle = isFocus ? colAccent : colInk1;
-      ctx.font = isFocus ? "700 10.8px ui-monospace, Menlo, monospace" : "500 10.5px ui-monospace, Menlo, monospace";
+      ctx.fillStyle = isStagedBad ? (st.theme === "dark" ? "#fbbf24" : "#b45309") : (isFocus ? colAccent : colInk1);
+      ctx.font = (isFocus || isStagedBad) ? "700 10.8px ui-monospace, Menlo, monospace" : "500 10.5px ui-monospace, Menlo, monospace";
       ctx.textAlign = "left";
       ctx.fillText(lblTxt, 10, ym + 3.5);
+      const baseTip = channelTooltip(tr);
       st.mcLabelHits.push({
         y0: Math.max(padT, ry), y1: Math.min(padT + ph, ry + rowH),
-        channel: tr.channel_name, tooltip: channelTooltip(tr),
+        channel: tr.channel_name,
+        tooltip: isStagedBad ? `${baseTip} · ${t("Staged bad (draft): {channels}", { channels: stagedBadNames.join(", ") })}` : baseTip,
       });
     }
     ctx.restore();
@@ -2841,7 +2980,7 @@
         ctx.fillStyle = "#10b981";
         ctx.fillRect(sbX + 1, my - 1.5, sbW - 2, 3);
       });
-      const focusIdx = traces.findIndex((tr) => tr.channel_name === st.channel);
+      const focusIdx = traces.findIndex((tr) => isFocusRow(tr));
       if (focusIdx >= 0) {
         const my = sbY + ((focusIdx + 0.5) / traces.length) * sbH;
         ctx.fillStyle = colAccent;
@@ -2876,6 +3015,12 @@
     // 4) Bottom Time Axis + Bottom-Left Non-Occluding Calibration Scale
     ctx.fillStyle = colInk2;
     ctx.font = "10.2px ui-monospace, Menlo, monospace";
+    const videoTime = videoPanel.cursor();
+    if (Number.isFinite(videoTime) && videoTime >= t0 + previewShiftSec && videoTime <= t1 + previewShiftSec) {
+      const x = xOf(videoTime);
+      ctx.save(); ctx.strokeStyle = "#ef9d2c"; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + ph); ctx.stroke(); ctx.restore();
+    }
     for (let i = 0; i <= 8; i++) {
       const t = t0 + previewShiftSec + (i / 8) * span;
       const x = padL + (i / 8) * pw;
@@ -2902,12 +3047,6 @@
     const reqCase = st.caseSlug;
     const reqRec = st.recording;
     const reqRun = st.runName;
-    st.triadLoading = true;
-    // Keep previous Triad & buttons steady during fast (<350ms) loads — saveVerdict() is already guarded by st.triadLoading!
-    const slowDimTimer = setTimeout(() => {
-      if (st.triadLoading && seq === st.triadReqSeq) setVerdictButtonsBusy(true);
-    }, 350);
-
     const params = {
       source_only: st.sourceOnly ? 1 : null,
       case: reqCase,
@@ -2968,25 +3107,19 @@
       params.event_id = "top_focal";
     }
 
-    const curEvId = st.triadData && st.triadData.focus_event ? st.triadData.focus_event.id : null;
-    const sameLoadedTarget = Boolean(
-      st.triadData &&
-      st.triadData.case === reqCase &&
-      st.triadData.recording === reqRec &&
-      (st.triadData.run_name || "baseline") === (reqRun || "baseline") &&
-      (
-        (params.event_id && params.event_id === curEvId) ||
-        (!curEvId &&
-          !params.event_id &&
-          params.center_seconds !== undefined &&
-          Array.isArray(st.triadData.window_seconds) &&
-          st.triadData.channel_name === params.channel &&
-          Math.abs(0.5 * (st.triadData.window_seconds[0] + st.triadData.window_seconds[1]) - Number(params.center_seconds)) < 1e-3)
-      )
-    );
-    if (!sameLoadedTarget) {
-      setVerdictButtonsBusy(true);
-    }
+    const rendered = st.triadData;
+    const requestKey = JSON.stringify([params, st.sideBySide, st.identityRevision]);
+    // During an identical background refresh an action can use the evidence still on screen.
+    // A changed interval, source, generation, or reviewer must finish loading first.
+    const sameEvidence = rendered && requestKey === st.renderedTriadRequest &&
+      ((rendered.focus_event && params.event_id === rendered.focus_event.id) ||
+       (!params.event_id && Number.isFinite(params.center_seconds))) &&
+      rendered.recording_fingerprint && rendered.recording_fingerprint === st.active?.recording_spec?.fingerprint &&
+      rendered.analysis_signature && rendered.analysis_signature === st.active?.run_analysis_signature &&
+      rendered.analysis_generation_id && rendered.analysis_generation_id === st.active?.run_analysis_generation_id;
+    st.triadLoading = !sameEvidence;
+    if (sameEvidence) updateVerdictPanel(rendered);
+    else setVerdictButtonsBusy(true);
     try {
       const canParallelCtrl = Boolean(
         st.sideBySide && params.event_id !== "control" && params.event_id !== "" && params.channel
@@ -3004,7 +3137,6 @@
         : Promise.resolve(null);
 
       const [tr, prefetchedCtrl] = await Promise.all([triadPromise, parallelCtrlPromise]);
-      clearTimeout(slowDimTimer);
       if (seq !== st.triadReqSeq || st.caseSlug !== reqCase || st.recording !== reqRec || st.runName !== reqRun) return;
 
       let ctrlTr = null;
@@ -3029,6 +3161,7 @@
         }
       }
       st.triadLoading = false;
+      st.renderedTriadRequest = requestKey;
       st.pendingTriadTarget = null;
       st.triadData = tr;
       st.ctrlTriadData = ctrlTr;
@@ -3067,6 +3200,7 @@
           };
         }
       }
+      videoPanel.align(currentVideoEegTime());
       const trItemKey = (tr.focus_event && tr.focus_event.id) || windowDraftToken(tr);
       swapNoteDraftForItem(tr.case || reqCase, tr.recording || reqRec, tr.run_name || reqRun || "baseline", trItemKey);
       updateVerdictPanel(tr);
@@ -3074,7 +3208,6 @@
       drawMultichannel();
       drawReaderMinimap();
     } catch (e) {
-      clearTimeout(slowDimTimer);
       if (seq === st.triadReqSeq) {
         st.triadLoading = false;
         st.pendingTriadTarget = null;
@@ -3656,10 +3789,11 @@
     }
   }
 
-  async function submitAsyncJob(endpoint, body, onComplete) {
+  async function submitAsyncJob(endpoint, body, onComplete, onFail = null) {
     try {
       const job = await postJSON(endpoint, body);
       st.activeJobId = job.job_id;
+      if (typeof qcDraft !== "undefined") qcDraft.render();
       const bar = $("jobBar");
       bar.classList.remove("hidden");
       $("jobTitle").textContent = job.label || t("Running job...");
@@ -3678,26 +3812,35 @@
           $("jobDetail").textContent = cur.detail || "";
           if (cur.status === "complete") {
             st.activeJobId = null;
+            if (typeof qcDraft !== "undefined") qcDraft.render();
             setTimeout(() => bar.classList.add("hidden"), 1400);
             if (onComplete) await onComplete(cur.result);
             return;
           }
           if (cur.status === "failed") {
             st.activeJobId = null;
-            toast(() => t("Job failed: {message}", { message: (cur.error && cur.error.message) || cur.detail }), 5000);
+            if (typeof qcDraft !== "undefined") qcDraft.render();
+            const errMsg = (cur.error && cur.error.message) || cur.detail;
+            toast(() => t("Job failed: {message}", { message: errMsg }), 5000);
+            if (onFail) onFail(errMsg);
             setTimeout(() => bar.classList.add("hidden"), 2500);
             return;
           }
           setTimeout(poll, 320);
         } catch (err) {
           st.activeJobId = null;
+          if (typeof qcDraft !== "undefined") qcDraft.render();
           bar.classList.add("hidden");
           toast(() => t("Job status error: {message}", { message: err.message }), 4000);
+          if (onFail) onFail(err.message);
         }
       };
       setTimeout(poll, 220);
+      return true;
     } catch (err) {
       toast(() => t("Failed to start job: {message}", { message: err.message }), 4500);
+      if (onFail) onFail(err.message);
+      return false;
     }
   }
 
@@ -4095,15 +4238,23 @@
   }
 
   // Open the recording first. Contact IDs in annotations belong to that recording.
-  async function jumpFromNavigation(recording, time, channel = null, sourceSignal = false, marker = null) {
+  async function jumpFromNavigation(recording, time, channel = null, sourceSignal = false, marker = null, expectedSource = null) {
     if (!isActiveCaseLoaded() || st.blinded || !Number.isFinite(time)) return;
     const expected = st.caseSlug;
-    if (recording !== st.recording) {
+    const targetRun = expectedSource?.run_name || st.runName;
+    if (recording !== st.recording || targetRun !== st.runName) {
       beginContextSwitch();
       const epoch = st.contextEpoch;
-      await bootstrap({ caseSlug: expected, recording, runName: st.runName, skipRender: true, lite: true });
+      await bootstrap({ caseSlug: expected, recording, runName: targetRun, skipRender: true, lite: true });
       if (st.contextEpoch !== epoch || !isActiveCaseLoaded(expected) || st.recording !== recording) return;
     }
+    if (expectedSource && (st.active.recording_spec?.fingerprint !== expectedSource.recording_fingerprint ||
+        (expectedSource.run_name && st.active.run_analysis_signature !== expectedSource.analysis_signature))) {
+      throw new Error(t("Cleared stale interval selection from another case/recording"));
+    }
+    // An earlier waveform response can arrive while the new Reader queue is loading.
+    ++st.mcReqSeq;
+    ++st.triadReqSeq;
     st.navigationMarker = marker;
     const raw = st.active.recording_spec?.channels || [];
     const rawCh = raw.find(ch => ch.id === channel || ch.name === channel);
@@ -4123,6 +4274,7 @@
     st.viewStartSec = st.startSec;
     $("readerStartInput").value = st.startSec.toFixed(1);
     switchView("reader", true, { keepWindow: true, manualTime: time });
+    return true;
   }
 
   function betweenReaderBounds(start) {
@@ -4131,7 +4283,8 @@
 
   const questions = createAgentQuestions({
     getCase: () => !st.blinded && isActiveCaseLoaded() ? st.caseSlug : null,
-    getIdentity: currentReviewerIdentity, getJSON, postJSON, operationId: genOpId, onSubmitted: flushDeferredUiSync,
+    getIdentity: currentReviewerIdentity, getJSON, postJSON, workspaceId: WORKSPACE_ID,
+    operationId: genOpId, onSubmitted: flushDeferredUiSync, onClaimExpiry: refreshAgentPresence,
   });
   questions.mount($("readerAskAgent"), () => {
     const data = st.mcData;
@@ -4166,9 +4319,74 @@
     },
   });
 
+  function readerSignalContext() {
+    if (st.view !== "reader" || st.blinded || !isActiveContextCommitted()) return null;
+    return {
+      case: st.caseSlug, recording: st.recording, run_name: st.active.run_summary ? st.runName : null,
+      fingerprint: st.active.recording_spec?.fingerprint, generation: st.active.run_analysis_generation_id,
+      duration: totalRecordingDuration(), start: st.startSec, seconds: st.winSec, focus: st.channel,
+      channels: st.active.recording_spec?.channels || [],
+    };
+  }
+
+  const spectrumPanel = window.createReaderSpectrumPanel({
+    getJSON, context: readerSignalContext,
+    jump: (channel, seconds) => jumpFromNavigation(st.recording, seconds, channel, true),
+  });
+  const eventAverage = window.createEventAverage({
+    host: $("eventAverageHost"), context: readerSignalContext, getJSON, postJSON,
+  });
+  const triggerEvents = window.createTriggerEvents({
+    host: $("triggerEventsHost"), context: readerSignalContext, postJSON,
+    onSaved: () => reviewAnnotations.sync(true),
+  });
+
+  function currentVideoEegTime() {
+    const tr = st.triadData;
+    if (tr?.recording === st.recording && tr.case === st.caseSlug) {
+      const ev = tr.focus_event;
+      if (Number.isFinite(ev?.start_seconds)) return ev.start_seconds;
+      const mt = st.manualCursorTarget;
+      if (mt?.recording === st.recording && mt.caseSlug === st.caseSlug && Number.isFinite(mt.centerSeconds)) return mt.centerSeconds;
+      if (tr.window_seconds) return (tr.window_seconds[0] + tr.window_seconds[1]) / 2;
+    }
+    return Math.min(totalRecordingDuration(), st.startSec + st.winSec / 2);
+  }
+  let videoPanAt = 0;
+  const videoPanel = window.createVideoSyncPanel({
+    context: () => st.view === "reader" && !st.blinded && isActiveContextCommitted() && ({
+      case: st.caseSlug, recording: st.recording, fingerprint: st.active.recording_spec?.fingerprint,
+    }),
+    getJSON, t, eegTime: currentVideoEegTime,
+    jump: seconds => jumpFromNavigation(st.recording, seconds, st.channel, st.sourceOnly),
+    onClock(seconds, playing) {
+      if (!st.mcData || st.view !== "reader") return;
+      if (playing && Number.isFinite(seconds) && performance.now() - videoPanAt > 800 &&
+          (seconds < st.mcData.start_seconds || seconds > st.mcData.end_seconds)) {
+        videoPanAt = performance.now();
+        st.startSec = betweenReaderBounds(seconds - st.winSec / 4);
+        st.viewStartSec = st.startSec;
+        $("readerStartInput").value = st.startSec.toFixed(1);
+        loadMultichannelCanvas(true);
+      } else {
+        drawMultichannel();
+      }
+    },
+  });
+  const imagingPanel = window.createImagingPanel({
+    element: $("imagingMount"), getJSON, postJSON,
+    context: () => !st.blinded && isActiveCaseLoaded() && ({
+      case: st.caseSlug, recording: st.recording, fingerprint: st.active.recording_spec?.fingerprint,
+      channel: st.channel,
+    }),
+    openContact: channel => jumpFromNavigation(st.recording, st.startSec + st.winSec / 2, channel, true),
+  });
+
   const evidencePanel = window.createEvidencePanel({
     getJSON, esc,
-    context: () => isActiveContextCommitted() && ({
+    recordingSpec: () => st.active?.recording_spec,
+    openIctalContact: (channel, seconds) => jumpFromNavigation(st.recording, seconds, channel, true),
+    context: () => !st.blinded && isActiveContextCommitted() && ({
       case: st.caseSlug,
       recording: st.recording,
       run_name: st.runName,
@@ -4193,9 +4411,118 @@
     },
   });
 
+  function morphologySource(channel) {
+    const data = st.mcData, spec = st.active?.recording_spec;
+    if (st.blinded || !channel || !isRenderedWaveformSynced() || st.mcRenderedSeq !== st.mcReqSeq ||
+        !spec || data.recording_fingerprint !== spec.fingerprint || data.montage !== "acquired" ||
+        st.montage !== data.requested_montage) return null;
+    const trace = data.traces.find(row => row.channel_name === channel);
+    if (!trace) return null;
+    const raw = spec.channels.find(row => row.id === trace.channel_id && row.name === channel);
+    const derived = trace.channel_space === "run_derived";
+    if (derived && (!data.analysis_signature || st.sourceOnly)) return null;
+    if (!derived && (!raw || raw.is_auxiliary || raw.unit !== "V")) return null;
+    return {
+      channel, channel_id: trace.channel_id, recording_fingerprint: data.recording_fingerprint,
+      channel_space: derived ? "run_derived" : "acquired",
+      reference: derived ? data.effective_reference_mode : spec.reference,
+      reference_run: derived ? data.run_name : null,
+      analysis_signature: derived ? data.analysis_signature : null,
+    };
+  }
+
+  function morphologySelection() {
+    const sel = st.dragSel;
+    if (!sel || sel.active || sel.caseSlug !== st.caseSlug || sel.recording !== st.recording ||
+        sel.runName !== st.runName || !sel.source || JSON.stringify(morphologySource(sel.channel)) !== JSON.stringify(sel.source)) return null;
+    return {...sel.source, start_seconds: sel.t0, end_seconds: sel.t1};
+  }
+
+  const morphologyReview = createMorphologyReview({
+    element: $("morphologyReview"), getJSON, postJSON, selection: morphologySelection,
+    identity: currentReviewerIdentity, operationId: genOpId,
+    context: () => !st.blinded && isActiveCaseLoaded() ? {
+      case: st.caseSlug, recording: st.recording, fingerprint: st.active.recording_spec?.fingerprint,
+      recordings: st.active.recordings || [], epoch: st.contextEpoch,
+    } : null,
+    jump: row => jumpFromNavigation(row.recording, (row.start_seconds + row.end_seconds) / 2,
+      row.channel, row.channel_space === "acquired", null, row),
+  });
+
+  const qcDraft = createQcDraftController({
+    host: $("qcDraftHost"),
+    postJSON,
+    toast,
+    context: () => !st.blinded && isActiveContextCommitted() && st.recording ? {
+      case: st.caseSlug,
+      recording: st.recording,
+      runName: st.runName || "baseline",
+      fingerprint: st.active?.recording_spec?.fingerprint || "",
+      recordingSpec: st.active?.recording_spec || null,
+      qcState: st.active?.qc_state || null,
+      epoch: st.contextEpoch || 0,
+    } : null,
+    selection: () => {
+      const sel = st.dragSel;
+      if (!sel || sel.active || !isRenderedWaveformSynced() ||
+          sel.caseSlug !== st.mcData.case || sel.recording !== st.mcData.recording ||
+          sel.runName !== (st.mcData.run_name || "baseline")) return null;
+      return sel;
+    },
+    isJobBusy: () => Boolean(st.activeJobId),
+    submitBranchJob: (payload, onDone, onFail) => submitAsyncJob("/api/jobs/branch", payload, onDone, onFail),
+    onVisualChange: () => {
+      if (st.mcData) drawMultichannel(true);
+    },
+    onBranchApplied: async (out, { caseSlug, recording }) => {
+      st.runName = out.run_name;
+      st.compareRun = st.runName;
+      await bootstrap({ caseSlug, recording, runName: st.runName });
+      toast(() => t("Completed QC branch '{run}'", { run: out.run_name }));
+    },
+    clearSelection: () => {
+      st.dragSel = null;
+      if ($("selectionBar")) $("selectionBar").classList.add("hidden");
+      if (st.mcData) drawMultichannel();
+    },
+  });
+
+  const reviewAnnotations = window.createReviewAnnotations({
+    getJSON, postJSON, t,
+    context: () => st.view === "reader" && !st.blinded && isActiveContextCommitted() ? {
+      case: st.caseSlug, recording: st.recording, fingerprint: st.active.recording_spec?.fingerprint,
+      channels: st.active.recording_spec?.channels || [],
+    } : null,
+    selection: () => {
+      const sel = st.dragSel;
+      if (!sel || sel.active || sel.caseSlug !== st.caseSlug || sel.recording !== st.recording ||
+          !Number.isFinite(sel.t0) || !Number.isFinite(sel.t1)) return null;
+      const derived = st.mcData?.montage !== "acquired" || sel.source?.channel_space === "run_derived";
+      return { onset: Math.min(sel.t0, sel.t1), duration: Math.max(0, sel.t1 - sel.t0),
+        channel: derived ? null : sel.channel || null, montageNote: derived };
+    },
+    jump: (time, channel) => jumpFromNavigation(st.recording, time, channel, Boolean(channel)),
+    onChange: () => {
+      eventAverage.updateAnnotations(reviewAnnotations.getState());
+      if (st.view === "reader" && st.mcData) { drawMultichannel(); drawReaderMinimap(); }
+    },
+  });
+
+  $("annotateSelectionBtn").addEventListener("click", () => {
+    $("selectionBar").classList.add("hidden");
+    reviewAnnotations.prefillFromSelection();
+  });
+
   function renderSelectionText() {
     const sel = st.dragSel;
     if (!sel || sel.t0 == null || sel.t1 == null) return;
+    for (const id of ["findSimilarBtn", "manualEventBtn"]) {
+      $(id).disabled = !morphologySelection();
+      $(id).title = $(id).disabled ? t("Select a single channel in the acquisition or saved analysis montage.") : "";
+    }
+    // Excluding "the selected channel" of a display pair would guess which acquired lead is meant.
+    $("excludeSelChBtn").disabled = !sel.source && displayMontages.isPairRow(sel.channel);
+    $("annotateSelectionBtn").disabled = st.blinded || !Number.isFinite(sel.t0) || !Number.isFinite(sel.t1);
     $("selectionText").textContent = t("Selected interval [{start}s, {end}s) on {caseName}/{recording}", {
       start: sel.t0, end: sel.t1, caseName: sel.caseSlug, recording: sel.recording,
     });
@@ -4203,12 +4530,16 @@
 
   function renderLanguageChange() {
     questions.render();
+    displayMontages.render();
     if (formatToast) $("toast").textContent = formatToast();
     if (st.caseStatus) renderCaseStatus();
     renderSyncBadge();
     syncReviewerSummary();
     renderCaseSelect();
     renderOpenModal();
+    reviewAnnotations?.renderLanguage();
+    eventAverage.sync();
+    triggerEvents.sync();
 
     // The header and modal renderers rebuild their options. Preserve in-progress choices.
     const selects = ["ovCmpRunA", "ovCmpRunB", "brState", "brProtocol", "cohProtocolSelect"];
@@ -4324,9 +4655,11 @@
     $("viewNav").querySelectorAll(".view-tab").forEach((b) => {
       b.addEventListener("click", () => switchView(b.getAttribute("data-view")));
     });
+    $("themeBtn").setAttribute("aria-pressed", String(st.theme === "dark"));
     $("themeBtn").addEventListener("click", () => {
       st.theme = st.theme === "dark" ? "light" : "dark";
       document.documentElement.setAttribute("data-theme", st.theme);
+      $("themeBtn").setAttribute("aria-pressed", String(st.theme === "dark"));
       try { localStorage.setItem("brainlens_theme", st.theme); } catch (_) {}
       refreshPalette();
       longPanels.redraw();
@@ -4449,10 +4782,15 @@
       drawMultichannel(true);
     });
     $("readerShortcutBtn").addEventListener("click", () => $("readerShortcutDialog").showModal());
-    for (const id of ["readerShortcutDialog", "screenCalibrationDialog"]) {
+    for (const id of ["readerShortcutDialog", "screenCalibrationDialog", "montageDialog"]) {
       $(id).addEventListener("close", flushDeferredUiSync);
     }
-    $("montageSelect").addEventListener("change", async (e) => { st.montage = e.target.value; st.calKey = ""; await loadMultichannelCanvas(); });
+    displayMontages.bind();
+    $("montageSelect").addEventListener("change", async (e) => {
+      const next = await displayMontages.willSelect(e.target.value);
+      if (next === null) { e.target.value = st.montage; return; }
+      st.montage = next; st.calKey = ""; await loadMultichannelCanvas();
+    });
     $("dispFilterSelect").addEventListener("change", async (e) => {
       st.dispFilter = e.target.value;
       st.customLff = st.customHff = null;
@@ -4741,6 +5079,9 @@
           toast(() => t("Switching case/recording — wait for waveforms to load"), 2000);
           return;
         }
+        const selTrace = c.chIdx >= 0 ? c.traces[c.chIdx] : null;
+        const channel = selTrace?.channel_name || null;
+        morphologyReview.clear();
         st.dragSel = {
           active: true,
           x0: c.clampedX,
@@ -4748,7 +5089,10 @@
           caseSlug: st.mcData.case,
           recording: st.mcData.recording,
           runName: st.mcData.run_name || "baseline",
-          channel: c.chIdx >= 0 && c.traces[c.chIdx] ? c.traces[c.chIdx].channel_name : null,
+          channel,
+          rawChannelIds: selTrace?.raw_channel_ids || [],
+          rawChannelNames: selTrace?.raw_channel_names || [],
+          source: morphologySource(channel),
         };
         return;
       }
@@ -5051,6 +5395,7 @@
         if (savedAuthor) $("authorInput").value = savedAuthor;
       } catch (_) {}
       $("authorInput").addEventListener("input", () => {
+        morphologyReview.clear();
         syncReviewerSummary({ persist: true });
         if (st.blinded || st.queueMode === "review_set") reloadReaderIdentity(true);
       });
@@ -5058,6 +5403,7 @@
     if ($("authorRoleSelect")) {
       if (st.preferredRealRole) $("authorRoleSelect").value = st.preferredRealRole;
       $("authorRoleSelect").addEventListener("change", () => {
+        morphologyReview.clear();
         st.userEditedRole = true;
         if ($("authorRoleSelect").value !== "engineering_rehearsal") {
           st.preferredRealRole = $("authorRoleSelect").value;
@@ -5068,7 +5414,10 @@
     }
     syncReviewerSummary({ persist: false });
 
+    $("findSimilarBtn").addEventListener("click", morphologyReview.find);
+    $("manualEventBtn").addEventListener("click", morphologyReview.mark);
     $("clearSelectionBtn").addEventListener("click", () => {
+      morphologyReview.clear();
       st.dragSel = null;
       $("selectionBar").classList.add("hidden");
       drawMultichannel();
@@ -5118,6 +5467,8 @@
         },
       );
     };
+    if ($("stageGlobalIntBtn")) $("stageGlobalIntBtn").addEventListener("click", () => qcDraft.stageFromSelection(false));
+    if ($("stageScopedIntBtn")) $("stageScopedIntBtn").addEventListener("click", () => qcDraft.stageFromSelection(true));
     $("excludeSelectionBtn").addEventListener("click", () => runExcludeSelection(false));
     if ($("excludeSelChBtn")) $("excludeSelChBtn").addEventListener("click", () => runExcludeSelection(true));
 
@@ -5128,7 +5479,12 @@
       const trace = getVisibleTraces().find((tr) => tr.channel_name === chName);
       $("chMenuTitle").textContent = t("Channel {channel}", { channel: trace?.anatomy ? channelCaption(trace) : chName });
       $("chBoostBtn").textContent = (st.channelGain[chName] || 1) > 1 ? t("Reset Channel Gain (1×)") : t("Boost Channel Gain (2×)");
-      menu.style.top = `${Math.max(24, Math.min(mc.clientHeight - 115, yPx))}px`;
+      // A display pair has no single acquired channel to mark bad.
+      const isPair = Boolean(trace && trace.pair);
+      $("chMarkBadBtn").disabled = isPair;
+      $("chMarkBadBtn").title = isPair ? t("Display pairs cannot be marked bad; switch to Acquired") : "";
+      qcDraft.populateChannelMenu($("chStageBadGroup"), trace, () => menu.classList.add("hidden"));
+      menu.style.top = `${Math.max(24, Math.min(mc.clientHeight - 145, yPx))}px`;
       menu.classList.remove("hidden");
     };
     mc.addEventListener("contextmenu", (e) => {
@@ -5255,10 +5611,13 @@
         const { rowH } = computeMcVerticalLayout(traces, ph);
         const idx = Math.max(0, Math.min(traces.length - 1, Math.floor((y - padT + st.scrollY) / rowH)));
         const t = st.viewStartSec + ((x - MC_PAD_L) / pw) * (st.mcData.end_seconds - st.mcData.start_seconds);
-        st.channel = traces[idx].channel_name;
+        const row = traces[idx];
+        // A display pair opens the Triad on its first acquired channel; the reader trace itself stays display-only.
+        const navChannel = row.source_channel || row.channel_name;
+        st.channel = navChannel;
         st.navigationMarker = null;
         st.selectedItemId = null;
-        st.pendingTriadTarget = { channel: traces[idx].channel_name, w0: t - st.triadSpan * 0.5, w1: t + st.triadSpan * 0.5 };
+        st.pendingTriadTarget = { channel: row.channel_name, w0: t - st.triadSpan * 0.5, w1: t + st.triadSpan * 0.5 };
         renderQueueList();
         drawMultichannel();
         await loadTriadCanvas({ eventId: "", centerSeconds: t });
@@ -5395,7 +5754,10 @@
     spc.addEventListener("click", (e) => {
       if (st.orbit.moved || !st.orbit.pts.length) return;
       const hit = spatialPointAt(e);
-      if (hit) { st.channel = hit.channel_name; st.shaft = hit.display_shaft || "ALL"; st.selectedItemId = null; switchView("reader"); }
+      if (hit) {
+        imagingPanel.selectContact(hit.channel_name);
+        st.channel = hit.channel_name; st.shaft = hit.display_shaft || "ALL"; st.selectedItemId = null; switchView("reader");
+      }
     });
 
     $("deidentifyExport").addEventListener("change", () => {
@@ -5407,36 +5769,39 @@
     });
     $("exportPseudonym").addEventListener("input", clearExportDownloads);
     $("rebuildSheetBtn").addEventListener("click", buildCaseSheet);
-    $("exportSlidesBtn").addEventListener("click", async (event) => {
+    async function exportConference(event) {
       if (st.blinded || !isActiveCaseLoaded()) return;
       const button = event.currentTarget;
+      const isPackage = button.id === "exportPackageBtn";
       const epoch = st.contextEpoch;
       const options = exportOptions();
       button.disabled = true;
       clearExportDownloads();
       try {
-        const job = await postJSON("/api/export-slides", {
+        const job = await postJSON(isPackage ? "/api/export-package" : "/api/export-slides", {
           case: st.caseSlug, primary_run: st.runName, comparison_run: st.compareRun,
           clinical_question: st.lastQuestionCase === st.caseSlug ? $("questionInput").value.trim() || null : null,
-          ...options,
+          ...options, deidentify: isPackage || options.deidentify,
         });
-        toast(() => t("Building MDT slides…"));
+        toast(() => t(isPackage ? "Building offline MDT package…" : "Building MDT slides…"));
         while (!st.blinded && exportContextMatches(epoch, options)) {
           const status = await getJSON(`/api/jobs/${job.job_id}`);
           if (st.blinded || !exportContextMatches(epoch, options)) return;
           if (status.status === "failed") throw new Error(status.error?.message || status.detail);
           if (status.status === "complete") {
-            showExportDownloads([[status.result.download_url, "Download MDT slides"]]);
+            showExportDownloads([[status.result.download_url, isPackage ? "Download shared MDT ZIP" : "Download MDT slides"]]);
             return;
           }
           await new Promise((resolve) => setTimeout(resolve, 500));
         }
       } catch (err) {
-        if (!st.blinded && exportContextMatches(epoch, options)) toast(() => t("Slide export failed: {message}", { message: err.message }), 4000);
+        if (!st.blinded && exportContextMatches(epoch, options)) toast(() => t(isPackage ? "Package export failed: {message}" : "Slide export failed: {message}", { message: err.message }), 4000);
       } finally {
         button.disabled = false;
       }
-    });
+    }
+    $("exportSlidesBtn").addEventListener("click", exportConference);
+    $("exportPackageBtn").addEventListener("click", exportConference);
     if ($("exportBidsBtn")) {
       $("exportBidsBtn").addEventListener("click", async () => {
         if (st.blinded || !isActiveCaseLoaded() || !st.recording) return;
@@ -5837,12 +6202,13 @@
           recording: jumpRec,
           runName: jumpRun,
           targetChannel: msg.channel || null,
+          sourceOnly: msg.source_only === true,
           targetView: "reader",
           skipRender: true,
           keepSwitching: true,
           lite: true,
         });
-        if (!st.active || st.loadedCaseSlug !== jumpCase) return;
+        if (!st.active || st.loadedCaseSlug !== jumpCase || (jumpRec && st.loadedRecSlug !== jumpRec)) return;
         st.selectedItemId = msg.event_id || null;
         const resolvedSh = st.channel ? resolveChannelShaft(st.channel) : null;
         st.shaft = resolvedSh || (st.active.recording_spec?.modality === "scalp" ? "ALL" : "PAGE:0");
@@ -5957,10 +6323,6 @@
     questions.refresh();
     try {
       const ui = await getJSON("/api/ui-state");
-      if (ui.pending_action_count !== undefined) {
-        st.pendingActionCount = Number(ui.pending_action_count || 0);
-        renderSyncBadge();
-      }
       if (ui.seq && ui.seq > st.uiSeq && ui.updated_by !== "workbench" && ui.updated_by !== "report_sheet" && ui.updated_by !== "pipeline") {
         if (isUserEditingOrModalOpen()) st.deferredUiSync = ui;
         else await applyRemoteUiState(ui);
@@ -6026,7 +6388,7 @@
       st.needsRefreshOnReconnect = false;
       st.sseEverOpened = true;
       st.sseConnected = !st.sessionExpired;
-      renderSyncBadge();
+      refreshAgentPresence();
       forwardSseToSheet("status", null, { online: st.sseConnected, sessionExpired: st.sessionExpired });
       // Refresh active view after pagehide/pageshow so verdicts saved while hidden sync immediately,
       // while keeping benign transient reconnects lightweight with zero flash!
@@ -6063,10 +6425,6 @@
     es.addEventListener("ui_state", async (ev) => {
       try {
         const ui = JSON.parse(ev.data || "{}");
-        if (ui.pending_action_count !== undefined) {
-          st.pendingActionCount = Number(ui.pending_action_count || 0);
-          renderSyncBadge();
-        }
         if (ui.seq && ui.seq > st.uiSeq && ui.updated_by !== "workbench" && ui.updated_by !== "report_sheet" && ui.updated_by !== "pipeline") {
           if (isUserEditingOrModalOpen()) {
             st.deferredUiSync = ui;
@@ -6077,17 +6435,14 @@
         }
       } catch (_) {}
     });
+    es.addEventListener("agent_presence", () => refreshAgentPresence());
     es.addEventListener("report_actions", (ev) => {
       try {
         const d = JSON.parse(ev.data || "{}");
-        if (d.global_pending_count !== undefined) {
-          st.pendingActionCount = Number(d.global_pending_count || 0);
-          renderSyncBadge();
-        } else if (d.pending_count !== undefined && (!d.case || d.case === st.caseSlug)) {
-          st.pendingActionCount = Number(d.pending_count || 0);
-          renderSyncBadge();
+        if (!d.case || d.case === st.caseSlug) {
+          refreshAgentPresence();
+          questions.refresh();
         }
-        if (!d.case || d.case === st.caseSlug) questions.refresh();
         forwardSseToSheet("report_actions", d);
       } catch (_) {}
     });
@@ -6128,6 +6483,11 @@
   const initOpts = (!st.selectedItemId && Number.isFinite(initCenter))
     ? { keepWindow: true, manualTime: initCenter, manualSpan: Number.isFinite(initSpan) && initSpan > 0 ? initSpan : undefined }
     : {};
+  if (urlParams.has("source_only")) initOpts.sourceOnly = urlParams.get("source_only") === "1";
+  if (urlParams.has("recording_fingerprint")) initOpts.sourceBinding = {
+    fingerprint: urlParams.get("recording_fingerprint"), signature: urlParams.get("analysis_signature"),
+    generation: urlParams.get("analysis_generation_id"),
+  };
   const focusStart = parseFloat(urlParams.get("start_seconds"));
   if (!st.selectedItemId && Number.isFinite(focusStart)) initOpts.focusStart = focusStart;
   bootstrap(initOpts).finally(() => connectSSE());

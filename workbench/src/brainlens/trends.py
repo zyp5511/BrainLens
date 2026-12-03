@@ -207,6 +207,47 @@ def _view(values, channels, epoch, compact, indices):
     return channels, top, (starts * epoch).tolist(), matrix.tolist(), width
 
 
+def _shaft_groups(rec, order, values, indices, epoch, width):
+    """Group acquisition channels before either channel or time compaction."""
+    members: dict[str, list[int]] = {}
+    for index in indices:
+        ch = rec.channels[index]
+        shaft = order.depth_shaft(ch.id, ch.name)
+        if shaft:
+            members.setdefault(shaft, []).append(index)
+    bad = [m for m in rec.markers if m.label.upper().startswith("BAD") and m.end > m.start]
+    groups = []
+    for name, rows in members.items():
+        cells = values[rows]  # independent copy; the raw contact view remains inspectable
+        channels = [rec.channels[i] for i in rows]
+        for i, ch in enumerate(channels):
+            aliases = {ch.id.casefold(), ch.name.casefold(), ch.original_label.casefold()}
+            for marker in bad:
+                if not marker.channels or any(c.casefold() in aliases for c in marker.channels):
+                    left = max(0, math.floor(marker.start / epoch))
+                    right = max(0, math.ceil(marker.end / epoch))
+                    cells[i, left:right] = np.nan
+        finite = np.isfinite(cells)
+        counts = finite.sum(axis=0)
+        scores = np.where(finite, cells, -np.inf)
+        winners = scores.argmax(axis=0)
+        peaks = scores[winners, np.arange(cells.shape[1])]
+        # A compact bin reports the exact winning epoch and its coverage, including
+        # contacts omitted by the ordinary compact response. Ties use acquisition display order.
+        starts = np.arange(0, len(peaks), width)
+        columns = starts if width == 1 else np.array([
+            start + np.argmax(peaks[start:start + width]) for start in starts
+        ])
+        groups.append({
+            "name": name, "member_ids": [ch.id for ch in channels],
+            "values": [float(peaks[c]) if counts[c] else None for c in columns],
+            "peak_channel_ids": [channels[winners[c]].id if counts[c] else None for c in columns],
+            "peak_epoch_seconds": [float(c * epoch) if counts[c] else None for c in columns],
+            "available_counts": counts[columns].tolist(),
+        })
+    return groups
+
+
 def recording_trends(
     store: WorkbenchStore, case: str, recording: str, *, measure: str = "ripple", epoch_seconds: float = 10,
     run: str | None = None, compact: bool = False, progress_cb: ProgressCallback | None = None,
@@ -266,6 +307,7 @@ def recording_trends(
     gaps = rec.gaps()
     result = {
         "mode": "trends", "case": case, "recording": recording, "recording_id": rec.id,
+        "recording_fingerprint": rec.fingerprint,
         "measure": measure, "units": _UNITS[measure],
         "purpose": "Quantitative trend for navigation.",
         "epoch_seconds": epoch, "duration_seconds": rec.duration, "run": run if measure == "hfo_rate" else None,
@@ -274,6 +316,8 @@ def recording_trends(
         "gaps": [{"start_seconds": a, "end_seconds": b} for a, b in (gaps[:_MAX_GAPS] if compact else gaps)],
         "gap_count": len(gaps),
     }
+    if measure in _BANDS:
+        result["shaft_groups"] = _shaft_groups(rec, order, values, indices, epoch, width)
     if not compact:
         result.update(file_boundaries=[0, rec.duration], markers=[m.model_dump(mode="json") for m in rec.markers])
     if progress_cb:
