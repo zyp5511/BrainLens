@@ -1,12 +1,14 @@
 # BrainLens
 
-**Review EEG and SEEG with your own AI agent.** Open a local folder of recordings, ask a question on a waveform, and let your agent bring the relevant trace into the window you are reading.
+**Review EEG and SEEG with your own AI agent.** Ask a question from the waveform reader. Your agent can follow it across recordings, bring the original tracings back to the screen, and prepare an editable case presentation.
 
-[Try the sample recording](#quick-start) · [Explore the workbench](#inside-the-workbench) · [Agent tools](#agent-tools) · [Documentation](#documentation)
+<a name="conference-demo"></a>
 
-<p><a href="docs/demo/readme/brainlens.mp4"><img src="docs/demo/readme/brainlens.gif" width="100%" alt="The complete BrainLens workbench, from the case overview through waveform review to the electrode map and case report" /></a></p>
+> “I’m taking this patient to epilepsy conference tomorrow. What should we put up on the screen, and what do we still need to settle?”
 
-[Watch the 42-second demo](docs/demo/readme/brainlens.mp4) · [Full launch walkthrough](https://github.com/user-attachments/assets/f7095cbc-efe1-4ee4-bf7a-d2962b82e8f0) · [Public recordings and credits](docs/demo/README.md#data-provenance--credits)
+https://github.com/user-attachments/assets/6e7f3f78-eeed-4435-8ed3-f4b3723b86cf
+
+**Tomorrow’s epilepsy conference** · 1 min 24 s · English audio and captions. [Download the video](docs/demo/readme/brainlens.mp4?raw=true) · [Download the case packet](docs/demo/readme/conference-packet.zip?raw=true) · [Try the sample recording](#quick-start)
 
 <a name="why-brainlens"></a>
 
@@ -29,18 +31,21 @@ In the five-minute HUP134 recording above, 1,147 of 1,150 HFO detections fell in
 
 ## From a question to a reviewed case
 
-A reviewer sent this request from the open HUP134 Reader to Codex:
+In the demo, the physician asks for help preparing a conference. The open Reader is on LB10 between seizures. Codex picks up the question there, checks the other recordings for the same patient, and comes back with two items for the meeting.
 
-> I’m presenting this case on Friday. Which contacts have local marks in both recordings? Show me a matching raw trace from the second recording, keep the uncertainty visible, and export a slide deck I can edit.
+| What the team will discuss | What the agent prepares |
+| --- | --- |
+| **What changes during the seizure?** | LC7 and LC8 on the same 30-second time axis. The timing analysis marks them 4.75 and 20.75 seconds after the annotated onset. The team can inspect both traces before interpreting the 16-second difference. |
+| **Which finding still needs a second read?** | In the first interictal recording, 1,147 of 1,150 detections fall in five multi-shaft groups. The three remaining marks occur within 32.3 ms. Both local marks in the second recording are on LB10. Its saved review in the first recording stays **Uncertain**. |
 
-Codex found marks on **LB10** in both recordings and opened the second trace in the same Reader. The acquisition reference was undocumented, so it left the waveform match unresolved. The reviewer opened the first mark at **179.435 s** and recorded **Uncertain**. The exported slide keeps that judgment alongside the signal and its model label.
+The physician chooses to open the meeting with the seizure traces and leave LB10 as a question. The agent exports an offline case sheet and 24 editable PowerPoint slides. In the final shot, a link in the case sheet reopens the original LC7 tracing at **124.750 s** in the recording workspace.
 
 <p>
-  <a href="docs/demo/readme/reviewed-trace.png"><img src="docs/demo/readme/reviewed-trace.png" width="410" alt="HUP134 in the full Waveform Reader, with LB10 selected and the Uncertain judgment saved" /></a>
-  <a href="docs/demo/brainlens-friday-review.pptx"><img src="docs/demo/readme/reviewed-slide.png" width="410" alt="The exported PowerPoint slide with the same LB10 waveform, time window and reviewer judgment" /></a>
+  <a href="docs/demo/readme/seizure-traces.png"><img src="docs/demo/readme/seizure-traces.png" width="410" alt="Acquired LC7 and LC8 seizure tracings displayed together from 117 to 147 seconds" /></a>
+  <a href="docs/demo/readme/conference-slide.png"><img src="docs/demo/readme/conference-slide.png" width="410" alt="Exported PowerPoint slide asking the team to compare LC7 and LC8 and independently review LB10" /></a>
 </p>
 
-[Open the full Reader image](docs/demo/readme/reviewed-trace.png) · [Download the editable case deck](docs/demo/brainlens-friday-review.pptx)
+[Open the conference packet](docs/demo/readme/conference-packet.zip?raw=true) · [Case notes, data credits and English captions](docs/demo/readme/README.md)
 
 For a study across patients, save a reviewed run’s analysis settings as a group protocol and batch it across a cohort. For an independent second read, freeze an event set, collect separate ratings and inspect the cases where readers disagree. [Reader agreement](docs/reader-agreement.md)
 
